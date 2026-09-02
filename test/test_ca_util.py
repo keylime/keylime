@@ -4,6 +4,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from test.ca_test_env import CA_TEST_ENV
+from unittest import mock
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -16,6 +18,19 @@ CODE_ROOT = f"{PACKAGE_ROOT}/keylime/"
 
 # Custom imports
 sys.path.insert(0, CODE_ROOT)
+
+_env_patcher = None
+
+
+def setUpModule() -> None:
+    global _env_patcher
+    _env_patcher = mock.patch.dict(os.environ, CA_TEST_ENV)
+    _env_patcher.start()
+
+
+def tearDownModule() -> None:
+    assert _env_patcher is not None
+    _env_patcher.stop()
 
 
 class CA_Util_Test(unittest.TestCase):
