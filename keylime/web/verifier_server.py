@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from typing import List, Optional
 
@@ -34,11 +35,108 @@ logger = keylime_logging.init_logging("verifier")
 class VerifierServer(Server):
     def __init__(self) -> None:
         super().__init__()
+        self._init_jwt_signer()
         self._prepare_agents_on_startup()
         self._clear_stale_sessions_on_startup()
         self._all_agents: List[VerfierMain] = []
         self._worker_agents: Optional[List[VerfierMain]] = None
         self._activate_task: Optional[asyncio.Task[None]] = None
+
+    @staticmethod
+    def _verifier_option(option: str, default: str = "") -> str:
+        """Read a [verifier] option honoring the KEYLIME_VERIFIER_* env var.
+
+        A set-but-BLANK env var must be treated as absent, not as an empty
+        override: config.get returns the blank value and skips the INI file
+        entirely (keylime/config.py _get_env returns "" rather than None),
+        which silently masks a configured jwt_signing_key or jwt_issuer --
+        the same masking bug already fixed for the password below. Only a
+        non-blank env var overrides the file. Values are normalized like
+        config.get normalizes them (surrounding spaces and quotes stripped);
+        secrets that must survive verbatim (the password) do NOT go through
+        here.
+        """
+        env_value = os.environ.get(f"KEYLIME_VERIFIER_{option.upper()}")
+        if env_value is not None and env_value.strip():
+            logger.info(
+                "option %s in section [verifier] was overridden by environment variable KEYLIME_VERIFIER_%s",
+                option,
+                option.upper(),
+            )
+            return env_value.strip('" ')
+        return config.get_config("verifier").get("verifier", option, fallback=default).strip('" ') or default
+
+    def _init_jwt_signer(self) -> None:
+        """Resolve the JWT signing key and instantiate the signer.
+
+        This must run in the parent process before workers are forked: the
+        signer is held as an instance attribute and inherited by the workers,
+        so all of them sign with the same key (and the same kid) that the
+        JWKS endpoint will serve. Resolving the key per worker instead would
+        give each one a different key on first boot. The issuer may remain
+        unset here; its resolution and fail-fast validation happen at
+        startup validation, and the signer refuses to sign without one.
+        """
+        # pylint: disable=import-outside-toplevel  # jwcrypto is only needed by the
+        # verifier: importing it at module scope would make it a startup dependency
+        # of every component that imports keylime.web (the registrar does), which
+        # never signs anything.
+        from keylime import jwt
+
+        # A present-but-blank option behaves exactly like an absent one:
+        # re-rendered configuration files (and config-management tools)
+        # can carry empty jwt_* lines, and those must fall back to the
+        # defaults rather than fail startup. Blank environment variables
+        # are likewise treated as absent: _verifier_option reads the INI
+        # file directly when the env var is blank, so a systemd drop-in
+        # exporting every documented variable cannot mask a configured
+        # value.
+        algorithm = self._verifier_option("jwt_signing_algorithm", "ES256")
+        key_path = self._verifier_option("jwt_signing_key") or None
+        # The password is the one option that must survive keylime's INI
+        # values unharmed: config.get strips surrounding
+        # spaces and double quotes, which corrupts passwords whose edge
+        # characters are significant. The documented environment variable
+        # is therefore read verbatim first. When it is unset or blank, the
+        # INI file is read DIRECTLY: config.get consults the environment
+        # again internally, so routing through it would let a blank
+        # environment variable mask the INI value.
+        password: Optional[str]
+        env_password = os.environ.get("KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD")
+        if env_password:
+            password = env_password
+        else:
+            password = (
+                config.get_config("verifier").get("verifier", "jwt_signing_key_password", fallback="").strip('" ')
+                or None
+            )
+        issuer = self._verifier_option("jwt_issuer") or None
+        raw_expiration = self._verifier_option("jwt_expiration_seconds", "")
+        if raw_expiration and raw_expiration.strip():
+            try:
+                expiration = int(raw_expiration)
+            except ValueError as e:
+                raise jwt.JwtSigningError(
+                    f"jwt_expiration_seconds in the [verifier] section must be an integer number of seconds: {e}"
+                ) from e
+        else:
+            expiration = jwt.DEFAULT_EXPIRATION_SECONDS
+
+        # Bounds are enforced here, before key resolution: configuration
+        # validation runs before anything that touches signing state, so
+        # an invalid value fails startup with the option named, early.
+        if not 1 <= expiration <= jwt.MAXIMUM_EXPIRATION_SECONDS:
+            raise jwt.JwtSigningError(
+                f"jwt_expiration_seconds in the [verifier] section must be between 1 and "
+                f"{jwt.MAXIMUM_EXPIRATION_SECONDS} seconds, got {expiration}"
+            )
+
+        autogen_path = os.path.join(config.WORK_DIR, jwt.AUTOGEN_KEY_DIRNAME, jwt.AUTOGEN_KEY_FILENAME)
+        signing_key = jwt.resolve_signing_key(key_path or None, password or None, algorithm, autogen_path)
+        self.jwt_signer: jwt.JwtSigner = jwt.JwtSigner(
+            signing_key, algorithm, issuer=issuer or None, expiration_seconds=expiration
+        )
+        logger.info("JWT signing ready, algorithm=%s kid=%s", algorithm, self.jwt_signer.kid)
 
     def _pre_fork(self) -> None:
         """Query agents from database before forking (only needed for PULL mode)."""
