@@ -8,11 +8,19 @@ Regression test for: Database connection inheritance across fork boundaries
 causing empty HTTP responses and JSON decode errors.
 """
 
+import ast
+import base64
+import configparser
+import json
 import os
 import re
+import shutil
+import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+from keylime import jwt
 from keylime.common import states
 from keylime.web.verifier_server import VerifierServer
 
@@ -532,6 +540,450 @@ class TestEngineDisposalDocumentation(unittest.TestCase):
             f"start_multi should document why engine disposal after fork is critical. "
             f"Expected mentions of inherit/connection/dispose/worker/parent, found: {found_terms}",
         )
+
+
+class TestVerifierServerJwtSignerPlacement(unittest.TestCase):
+    """Source-scan test pinning the pre-fork placement of JWT signer init.
+
+    Key resolution must run in the parent process (VerifierServer.__init__)
+    before workers are forked: per-worker resolution would give every worker
+    its own key on first boot, producing tokens whose kids the JWKS endpoint
+    never serves. A runtime test cannot catch this regression (all wiring
+    tests call _init_jwt_signer directly), so the placement is asserted on
+    the source — parsed with ast, so a commented-out or string-embedded call
+    cannot satisfy the check.
+    """
+
+    def _method_calls(self, method_name: str, call_name: str):
+        """Return the Call nodes for self.<call_name>() inside a VerifierServer method."""
+        server_path = os.path.join(os.path.dirname(__file__), "..", "keylime", "web", "verifier_server.py")
+        with open(server_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "VerifierServer":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
+                        return [
+                            call
+                            for call in ast.walk(item)
+                            if isinstance(call, ast.Call)
+                            and isinstance(call.func, ast.Attribute)
+                            and call.func.attr == call_name
+                            and isinstance(call.func.value, ast.Name)
+                            and call.func.value.id == "self"
+                        ]
+        self.fail(f"method {method_name} not found in VerifierServer")
+
+    def test_init_jwt_signer_called_in_init_before_agents(self):
+        jwt_calls = self._method_calls("__init__", "_init_jwt_signer")
+        self.assertTrue(
+            jwt_calls,
+            "_init_jwt_signer() must be called in VerifierServer.__init__ so the signer exists before forking",
+        )
+        agent_calls = self._method_calls("__init__", "_prepare_agents_on_startup")
+        self.assertTrue(
+            agent_calls, "_prepare_agents_on_startup() not found in __init__ (test ordering assumption broken)"
+        )
+        self.assertLess(
+            max(call.lineno for call in jwt_calls),
+            min(call.lineno for call in agent_calls),
+            "_init_jwt_signer() must run before the database-touching startup helpers",
+        )
+
+    def test_init_jwt_signer_not_in_post_fork(self):
+        calls = self._method_calls("_post_fork", "_init_jwt_signer")
+        self.assertEqual(
+            calls,
+            [],
+            "_init_jwt_signer() must NOT run in _post_fork: per-worker key resolution would fork the signing key",
+        )
+
+
+class TestVerifierServerInitJwtSigner(unittest.TestCase):
+    """Test cases for VerifierServer._init_jwt_signer()."""
+
+    class _KeylimeLikeParser(configparser.RawConfigParser):
+        """Mimics keylime.config.get: an absent option returns '' (the
+        module-level default fallback) instead of raising, and the
+        WORK_DIR attribute the wiring reads is set at construction."""
+
+        def __init__(self, work_dir: str, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.WORK_DIR = work_dir
+
+        def get(self, section, option, *, fallback="", **kwargs):
+            return super().get(section, option, fallback=fallback, **kwargs)
+
+        def get_config(self, _component):
+            # The wiring's direct INI read for the password: hand back the
+            # parser itself, optionally scoped by component (single file).
+            return self
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    def _server(self):
+        # Create instance without calling __init__ to avoid port binding
+        return VerifierServer.__new__(VerifierServer)
+
+    # Every KEYLIME_VERIFIER_JWT_* variable the wiring reads via
+    # _verifier_option or the verbatim password path. Tests must be
+    # isolated from the developer's or CI runner's shell: an exported
+    # variable would win over the mock (the env is read before the
+    # config), producing misleading failures in tests that exercise the
+    # opposite behavior.
+    _JWT_ENV_VARS = frozenset(
+        {
+            "KEYLIME_VERIFIER_JWT_SIGNING_KEY",
+            "KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD",
+            "KEYLIME_VERIFIER_JWT_SIGNING_ALGORITHM",
+            "KEYLIME_VERIFIER_JWT_ISSUER",
+            "KEYLIME_VERIFIER_JWT_EXPIRATION_SECONDS",
+        }
+    )
+
+    def _patched_config(self, **values):
+        mock_config = MagicMock()
+        mock_config.WORK_DIR = self.tmp_dir
+        defaults = {
+            "jwt_signing_algorithm": "ES256",
+            "jwt_signing_key": "",
+            "jwt_signing_key_password": "",
+            "jwt_issuer": "",
+            "jwt_expiration_seconds": "300",
+        }
+        defaults.update(values)
+
+        # The mocks are option-name aware and honor the fallback, so a
+        # test fails if the code reads a wrong option name or drops a
+        # fallback (the 2.5-compatibility mechanism)
+        def get(_component, option, fallback=None, **_kwargs):
+            return defaults.get(option, fallback)
+
+        def getint(_component, option, fallback=None, **_kwargs):
+            value = defaults.get(option, fallback)
+            return int(value) if value is not None else fallback
+
+        mock_config.get.side_effect = get
+        mock_config.getint.side_effect = getint
+
+        # The wiring reads the INI password directly through get_config
+        # (to bypass config.get's internal env re-check), so the mock
+        # needs that surface too.
+
+        class _IniFile:
+            @staticmethod
+            def get(_section, option, fallback=None, **_kwargs):
+                return defaults.get(option, fallback)
+
+        mock_config.get_config.side_effect = lambda _component: _IniFile
+
+        @contextmanager
+        def _patched():
+            with patch("keylime.web.verifier_server.config", mock_config):
+                # Strip any jwt_* env vars the shell happens to carry:
+                # _verifier_option reads os.environ BEFORE the config
+                # mock, so an exported variable would silently override
+                # the mock and break the test with a misleading error.
+                # Blank them (not remove) so the fixed code falls through
+                # to the mock; the blank-env regression tests below still
+                # work because their own patch.dict runs INSIDE this
+                # context and overrides with the same blank value.
+                cleaned = {var: "" for var in self._JWT_ENV_VARS if var in os.environ}
+                if cleaned:
+                    with patch.dict(os.environ, cleaned, clear=False):
+                        yield
+                else:
+                    yield
+
+        return _patched()
+
+    def test_init_jwt_signer_autogenerates_and_persists(self):
+        """With no jwt_signing_key configured, a key is generated and persisted."""
+        server = self._server()
+        with self._patched_config():
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        persisted = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        self.assertTrue(os.path.exists(persisted))
+        self.assertEqual(server.jwt_signer.algorithm, "ES256")
+        self.assertIsNotNone(server.jwt_signer.kid)
+
+    def test_init_jwt_signer_reuses_persisted_key(self):
+        """A second initialization reuses the persisted key (same kid)."""
+        first = self._server()
+        with self._patched_config():
+            first._init_jwt_signer()  # pylint: disable=protected-access
+
+        second = self._server()
+        with self._patched_config():
+            second._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertEqual(first.jwt_signer.kid, second.jwt_signer.kid)
+
+    def test_init_jwt_signer_without_issuer_leaves_signer_unable_to_sign(self):
+        """The signer is instantiated with no issuer and refuses to sign."""
+        server = self._server()
+        with self._patched_config():
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertIsNone(server.jwt_signer.issuer)
+        with self.assertRaises(jwt.JwtSigningError):
+            server.jwt_signer.sign({})
+
+    def test_init_jwt_signer_with_configured_issuer_signs(self):
+        """A configured jwt_issuer produces a signer that signs tokens carrying it."""
+        server = self._server()
+        with self._patched_config(jwt_issuer="https://verifier.example.com"):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com")
+        token = server.jwt_signer.sign({})
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        self.assertEqual(claims["iss"], "https://verifier.example.com")
+
+    def test_init_jwt_signer_invalid_expiration_is_clear_error(self):
+        """A non-integer jwt_expiration_seconds names the option instead of a raw ValueError."""
+        server = self._server()
+        with self._patched_config(jwt_expiration_seconds="twenty"):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_expiration_seconds", str(ctx.exception))
+
+    def test_init_jwt_signer_blank_values_behave_as_absent(self):
+        """Blank jwt_* lines (e.g. a re-rendered config) fall back to the defaults."""
+        parser = self._KeylimeLikeParser(self.tmp_dir)
+        parser.read_string(
+            "[verifier]\n"
+            "jwt_signing_algorithm = \n"
+            "jwt_signing_key = \n"
+            "jwt_signing_key_password = \n"
+            "jwt_issuer = \n"
+            "jwt_expiration_seconds = \n"
+        )
+        server = self._server()
+        with patch("keylime.web.verifier_server.config", parser):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertEqual(server.jwt_signer.algorithm, "ES256")
+        self.assertIsNotNone(server.jwt_signer.kid)  # key auto-generated
+        self.assertIsNone(server.jwt_signer.issuer)
+
+    def test_init_jwt_signer_absent_options_fall_back(self):
+        """A config without any jwt_* options (pre-2.6) uses the defaults."""
+        parser = self._KeylimeLikeParser(self.tmp_dir)
+        parser.read_string("[verifier]\nuuid = some-verifier\n")
+        server = self._server()
+        with patch("keylime.web.verifier_server.config", parser):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertEqual(server.jwt_signer.algorithm, "ES256")
+        self.assertIsNotNone(server.jwt_signer.kid)
+
+    def test_init_jwt_signer_invalid_expiration_leaves_persisted_key_unchanged(self):
+        """An out-of-bounds expiration fails startup BEFORE key resolution:
+        with an algorithm change also configured (which would regenerate
+        the persisted key), the key file and its kid must survive the
+        rejection untouched."""
+        first = self._server()
+        with self._patched_config():
+            first._init_jwt_signer()  # pylint: disable=protected-access
+        persisted = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        with open(persisted, "rb") as f:
+            key_before = f.read()
+
+        second = self._server()
+        with self._patched_config(jwt_signing_algorithm="RS256", jwt_expiration_seconds="0"):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                second._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_expiration_seconds", str(ctx.exception))
+        with open(persisted, "rb") as f:
+            self.assertEqual(f.read(), key_before)
+
+        # After the failed start, a valid configuration still resolves to
+        # the SAME key (no silent rotation on the way to a rejection)
+        third = self._server()
+        with self._patched_config():
+            third._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(third.jwt_signer.kid, first.jwt_signer.kid)
+
+    def test_init_jwt_signer_valid_algorithm_change_still_regenerates_after_removal(self):
+        """The bounds hoist must not block legitimate regeneration: with a
+        persisted incompatible key, startup fails loudly and the key file
+        is untouched; once the operator removes it (the explicit rotation
+        act), the same configuration generates a new key."""
+        first = self._server()
+        with self._patched_config():
+            first._init_jwt_signer()  # pylint: disable=protected-access
+        persisted = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        with open(persisted, "rb") as f:
+            key_before = f.read()
+
+        second = self._server()
+        with self._patched_config(jwt_signing_algorithm="RS256"):
+            with self.assertRaises(jwt.JwtKeyError) as ctx:
+                second._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("remove the file", str(ctx.exception))
+        with open(persisted, "rb") as f:
+            self.assertEqual(f.read(), key_before)
+
+        os.unlink(persisted)
+        third = self._server()
+        with self._patched_config(jwt_signing_algorithm="RS256"):
+            third._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertNotEqual(first.jwt_signer.kid, third.jwt_signer.kid)
+
+    def test_init_jwt_signer_operator_key_with_password(self):
+        """The operator-key branch through the wiring: an encrypted PEM with
+        jwt_signing_key and jwt_signing_key_password actually threaded
+        through (a dropped password argument would fail here)."""
+        jwk = jwt.generate_signing_key("ES256")
+        expected_kid = jwk.get("kid")
+        encrypted_path = os.path.join(self.tmp_dir, "operator-key.pem")
+        with open(encrypted_path, "wb") as f:
+            f.write(jwk.export_to_pem(private_key=True, password=b"secret"))
+        os.chmod(encrypted_path, 0o600)
+
+        server = self._server()
+        with self._patched_config(jwt_signing_key=encrypted_path, jwt_signing_key_password="secret"):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.kid, expected_kid)
+
+    def test_init_jwt_signer_operator_key_wrong_password(self):
+        """A wrong password through the wiring is a JwtKeyError, not a raw
+        jwcrypto exception."""
+        jwk = jwt.generate_signing_key("ES256")
+        encrypted_path = os.path.join(self.tmp_dir, "operator-key.pem")
+        with open(encrypted_path, "wb") as f:
+            f.write(jwk.export_to_pem(private_key=True, password=b"secret"))
+        os.chmod(encrypted_path, 0o600)
+
+        server = self._server()
+        with self._patched_config(jwt_signing_key=encrypted_path, jwt_signing_key_password="wrong"):
+            with self.assertRaises(jwt.JwtKeyError):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+
+    def test_init_jwt_signer_password_env_read_verbatim(self):
+        """Passwords whose significant edge characters need preserving are
+        only representable through the environment variable: config.get
+        strips surrounding spaces and double quotes from INI values, so a
+        password ending in a space must arrive intact via the env var,
+        verbatim."""
+        jwk = jwt.generate_signing_key("ES256")
+        expected_kid = jwk.get("kid")
+        encrypted_path = os.path.join(self.tmp_dir, "operator-key.pem")
+        with open(encrypted_path, "wb") as f:
+            f.write(jwk.export_to_pem(private_key=True, password=b"secret "))  # trailing space is significant
+        os.chmod(encrypted_path, 0o600)
+
+        env = {"KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD": "secret "}
+        server = self._server()
+        with self._patched_config(jwt_signing_key=encrypted_path, jwt_signing_key_password="stripped-by-config-get"):
+            with patch.dict(os.environ, env):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.kid, expected_kid)
+
+        # The stripped form (what a config-file read would produce) must
+        # fail: the env value is not passed through the INI normalization
+        with self._patched_config(jwt_signing_key=encrypted_path):
+            with patch.dict(os.environ, {"KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD": "secret"}):
+                with self.assertRaises(jwt.JwtKeyError):
+                    self._server()._init_jwt_signer()  # pylint: disable=protected-access
+
+    def test_init_jwt_signer_blank_env_key_does_not_mask_ini(self):
+        """A set-but-blank KEYLIME_VERIFIER_JWT_SIGNING_KEY must not hide a
+        configured jwt_signing_key: config.get returns the blank env value
+        and skips the INI file, silently switching the trust anchor to an
+        auto-generated key.
+
+        This test exercises the REAL keylime.config module (patched only
+        at get_config to inject the test parser), so the genuine _get_env
+        env-first code path runs: reverting _verifier_option to config.get
+        makes the real _get_env return the blank override, skip the INI,
+        and fail this test. The mock-based tests cannot detect that
+        revert because their config doubles never model _get_env."""
+        jwk = jwt.generate_signing_key("ES256")
+        expected_kid = jwk.get("kid")
+        key_path = os.path.join(self.tmp_dir, "operator-key.pem")
+        with open(key_path, "wb") as f:
+            f.write(jwk.export_to_pem(private_key=True, password=None))
+        os.chmod(key_path, 0o600)
+
+        parser = self._KeylimeLikeParser(self.tmp_dir)
+        parser.read_string("[verifier]\n" f"jwt_signing_key = {key_path}\n")
+        server = self._server()
+        # Patch get_config on the real keylime.config module so the
+        # genuine config.get and _get_env code paths execute; only the
+        # parser is injected. verifier_server.config stays the real module.
+        with patch("keylime.config.get_config", return_value=parser):
+            with patch.dict(os.environ, {"KEYLIME_VERIFIER_JWT_SIGNING_KEY": ""}):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.kid, expected_kid)
+
+    def test_init_jwt_signer_blank_env_issuer_does_not_mask_ini(self):
+        server = self._server()
+        with self._patched_config(jwt_issuer="https://verifier.example.com"):
+            with patch.dict(os.environ, {"KEYLIME_VERIFIER_JWT_ISSUER": ""}):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com")
+
+    def test_init_jwt_signer_blank_env_algorithm_does_not_mask_ini(self):
+        server = self._server()
+        with self._patched_config(jwt_signing_algorithm="RS256"):
+            with patch.dict(os.environ, {"KEYLIME_VERIFIER_JWT_SIGNING_ALGORITHM": ""}):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.algorithm, "RS256")
+
+    def test_init_jwt_signer_blank_env_inifile_password_still_used(self):
+        """The masking bug this guards: a blank environment variable must
+        not hide the INI password. The INI side runs through a REAL
+        parser here (config.get_config().get()), not the option mocks --
+        the original defect was invisible to the mocked tests."""
+        jwk = jwt.generate_signing_key("ES256")
+        expected_kid = jwk.get("kid")
+        encrypted_path = os.path.join(self.tmp_dir, "operator-key.pem")
+        with open(encrypted_path, "wb") as f:
+            f.write(jwk.export_to_pem(private_key=True, password=b"secret"))
+        os.chmod(encrypted_path, 0o600)
+
+        parser = self._KeylimeLikeParser(self.tmp_dir)
+        parser.read_string("[verifier]\n" f"jwt_signing_key = {encrypted_path}\n" "jwt_signing_key_password = secret\n")
+        server = self._server()
+        with patch("keylime.web.verifier_server.config", parser):
+            with patch.dict(os.environ, {"KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD": ""}):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.kid, expected_kid)
+
+    def test_init_jwt_signer_blank_password_env_falls_back_to_config(self):
+        """A present-but-blank env var behaves like a blank INI line: no
+        password override, the configuration file value applies."""
+        jwk = jwt.generate_signing_key("ES256")
+        expected_kid = jwk.get("kid")
+        encrypted_path = os.path.join(self.tmp_dir, "operator-key.pem")
+        with open(encrypted_path, "wb") as f:
+            f.write(jwk.export_to_pem(private_key=True, password=b"secret"))
+        os.chmod(encrypted_path, 0o600)
+
+        server = self._server()
+        with self._patched_config(jwt_signing_key=encrypted_path, jwt_signing_key_password="secret"):
+            with patch.dict(os.environ, {"KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD": ""}):
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertEqual(server.jwt_signer.kid, expected_kid)
+
+    def test_init_jwt_signer_corrupt_persisted_key_fails(self):
+        """A corrupt persisted key file is a hard error, not a regeneration."""
+        persisted = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        os.makedirs(os.path.dirname(persisted), mode=0o700)
+        with open(persisted, "wb") as f:
+            f.write(b"corrupt")
+        os.chmod(persisted, 0o600)
+
+        server = self._server()
+        with self._patched_config():
+            with self.assertRaises(jwt.JwtKeyError):
+                server._init_jwt_signer()  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":
