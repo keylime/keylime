@@ -354,6 +354,56 @@ shutdown_drain_timeout = {{ verifier.shutdown_drain_timeout }}
 # for the expected file format and refresh instructions.
 amd_anchor_path = {{ verifier.amd_anchor_path }}
 
+# Path to the PEM private key used to sign the JWT attestation results of
+# the evidence verification API's planned signed response (the API does
+# not return signed results yet; configuring a key and an issuer alone
+# does not enable them). The file must be a regular
+# file, readable by the verifier, with mode 0600 (group/world access is
+# refused) and owned by the user the verifier runs as (set ownership
+# before restarting the verifier). Leave empty to have the verifier generate a key automatically
+# (ES256 by default) and persist it to signing/jwt_signing_key.pem under
+# its working directory (/var/lib/keylime by default), reusing it across
+# restarts while it stays compatible with jwt_signing_algorithm (changing
+# the algorithm regenerates it and therefore rotates the kid). That
+# location must be on persistent storage: if the working
+# directory does not survive a restart, a new key (and therefore a new
+# kid) is generated on every boot. Note this is a different directory from
+# signing_keys/, which holds the DSSE runtime policy keys.
+jwt_signing_key = {{ verifier.jwt_signing_key }}
+
+# Password to decrypt the JWT signing key, if the key file is encrypted.
+# Only applies when jwt_signing_key is set: an auto-generated key is always
+# written unencrypted with mode 0600. The password protects the key at
+# rest, so the configuration file holding it must be protected accordingly
+# (root-owned, not world-readable). Passwords whose significant edge
+# characters need preserving (leading/trailing spaces, surrounding double
+# quotes) can only be provided via the
+# KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD environment variable, which is
+# read verbatim; the configuration file value is normalized (surrounding
+# spaces and quotes are stripped).
+jwt_signing_key_password = {{ verifier.jwt_signing_key_password }}
+
+# JWT signing algorithm. Any asymmetric algorithm supported by the JWT
+# library is accepted, except "none" and the symmetric HS256/HS384/HS512
+# family, which are always rejected. Algorithm names are case-sensitive.
+# For EdDSA-family signatures prefer the fully-specified "Ed25519" and
+# "Ed448" names, registered by RFC 9864, which bind the key curve
+# exactly; the polymorphic "EdDSA" identifier is deprecated by that RFC
+# but stays accepted (it takes either curve).
+# Default: ES256
+jwt_signing_algorithm = {{ verifier.jwt_signing_algorithm }}
+
+# Issuer URI for the iss claim of the signed attestation results (e.g.,
+# https://verifier.example.com). Leave empty for now and the verifier
+# will not issue any tokens until an issuer is configured; deriving the
+# issuer from the verifier TLS certificate's Subject Alternative Name
+# when this option is empty is planned for a future update.
+jwt_issuer = {{ verifier.jwt_issuer }}
+
+# Lifetime of the signed attestation results, in seconds.
+# Default: 300
+jwt_expiration_seconds = {{ verifier.jwt_expiration_seconds }}
+
 [revocations]
 
 # List of revocation notification methods to enable.
