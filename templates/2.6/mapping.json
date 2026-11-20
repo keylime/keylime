@@ -7,7 +7,12 @@
                 "shutdown_drain_timeout": "10",
                 "max_workers": "16",
                 "auto_recover_attestation_failures": "False",
-                "amd_anchor_path": ""
+                "amd_anchor_path": "",
+                "jwt_signing_key": "",
+                "jwt_signing_key_password": "",
+                "jwt_signing_algorithm": "ES256",
+                "jwt_issuer": "",
+                "jwt_expiration_seconds": "300"
             }
         },
         "registrar": {
