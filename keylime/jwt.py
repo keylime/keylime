@@ -11,9 +11,11 @@ as specified by enhancement-133 (EAT/EAR signed results). It owns:
 - the standard claims (``iss``, ``iat``, ``nbf``, ``exp``, ``jti``)
   and the ``kid`` header, derived as an RFC 7638 JWK thumbprint.
 
-The JWKS endpoint (SECENGSP-12709) and issuer resolution (SECENGSP-12719)
-are handled elsewhere; until an issuer is set, ``JwtSigner.sign()``
-refuses to produce tokens.
+The JWKS endpoint that publishes the public keys is a separate change.
+Issuer identity is resolved by the verifier at startup, either from the
+``jwt_issuer`` option or, when that is unset, derived from the verifier
+TLS certificate's Subject Alternative Names (see ``derive_issuer``); a
+signer constructed without an issuer refuses to sign.
 
 The signer is initialized by the ``keylime_verifier`` entrypoint
 (``keylime.cmd.verifier:main``) before workers are forked; the legacy
@@ -23,8 +25,10 @@ The signer is initialized by the ``keylime_verifier`` entrypoint
 import base64
 import errno
 import fcntl
+import ipaddress
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -32,6 +36,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from jwcrypto.common import JWException
 from jwcrypto.jwk import JWK
@@ -117,6 +122,13 @@ TOKEN_TYPE = "JWT"
 AUTOGEN_KEY_DIRNAME = "signing"
 AUTOGEN_KEY_FILENAME = "jwt_signing_key.pem"
 
+# DNS names never used for a derived issuer: an identity built on localhost
+# is no identity. A best-effort hygiene filter, not a security control --
+# bypassing it requires the same root access that sets jwt_issuer directly.
+# The comparison is case-insensitive and ignores a trailing dot (RFC 4343
+# DNS semantics), so LOCALHOST and "localhost." are filtered like localhost.
+LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
 
 class JwtSigningError(Exception):
     """Raised when JWT signing cannot be performed or configured."""
@@ -162,6 +174,44 @@ def _validate_algorithm(algorithm: str) -> str:
             f"JWT signing algorithm '{algorithm}' is not allowed: 'none' and symmetric (HS*) algorithms are denied"
         )
     return algorithm
+
+
+# RFC 3986: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+# RFC 1123 hostname, strictly: alphanumerics and hyphens per label (no
+# leading/trailing hyphen), labels joined by dots, no other characters.
+# One optional terminal dot is the absolute-FQDN spelling (RFC 1035) and
+# is accepted. Applied before interpolating a DNS SAN into
+# https://<host>:<port>, where any other character silently changes the
+# shape of the resulting URL.
+_HOSTNAME_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME_RE = re.compile(rf"{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*\.?")
+
+
+def _validate_iss(value: str, source: str) -> None:
+    """Reject issuer values that cannot appear in an ``iss`` claim.
+
+    Control characters (C0/C1, including DEL), whitespace and empty
+    values are rejected, and a colon-bearing value must be a valid
+    URI per RFC 7519 StringOrURI (a scheme starting with a letter,
+    per RFC 3986). This is the one rule every issuer path goes
+    through, whether the value came from configuration or from a
+    certificate SAN.
+    """
+    if not value:
+        raise JwtSigningError(f"JWT issuer from {source} must not be empty")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or c.isspace() for c in value):
+        raise JwtSigningError(
+            f"JWT issuer from {source} is not a valid StringOrURI (contains control characters or whitespace): {value!r}"
+        )
+    if ":" in value:
+        scheme = value.split(":", 1)[0]
+        if _SCHEME_RE.fullmatch(scheme) is None:
+            raise JwtSigningError(
+                f"JWT issuer from {source} contains a colon but is not a valid URI (bad scheme): {value!r}; "
+                "set jwt_issuer to a URI with a valid scheme"
+            )
 
 
 def _check_asymmetric(jwk: JWK) -> None:
@@ -265,8 +315,13 @@ def _prepare_key_dir(key_dir: str) -> None:
     """Ensure the signing-key directory exists with mode 0700, owned by us,
     and recorded durably in its parent.
 
-    A freshly created directory is chmod-ed explicitly so the mode does
-    not depend on the process umask. A pre-existing directory is validated
+    A freshly created directory is created at a TEMPORARY path within
+    its parent, mode-set there via mkdtemp's explicit chmod (which
+    bypasses the process umask), and atomically renamed into place, so
+    the final path never holds a partially initialized directory --
+    under umask 0277 a direct makedirs-then-chmod leaves mode 0500 in
+    the crash window, which the existing-directory repair does not
+    cover. A pre-existing directory is validated
     for owner and mode BEFORE any repair: the group/world policy applies
     to the directory as it was found, so repairing first would launder a
     group-accessible stranded directory into acceptance. The directory
@@ -315,14 +370,49 @@ def _prepare_key_dir(key_dir: str) -> None:
                     f"cannot restore owner permissions on JWT signing key directory {key_dir}: {e}"
                 ) from e
     else:
+        # The directory is created at a TEMPORARY path first, mode-fixed
+        # there, then atomically renamed into place. Creating directly at
+        # the final path and chmod-ing afterwards leaves a window (under
+        # umask 0277, mode 0500 appears between mkdir and chmod) that the
+        # existing-directory repair below does not cover -- it only
+        # repairs mode 000, not mode 0500, because a partially-permitted
+        # directory may be deliberate. With the temp-then-rename pattern,
+        # the directory is never visible at its final path in a partially
+        # initialized state.
+        parent = os.path.dirname(key_dir) or "."
         try:
-            os.makedirs(key_dir, mode=0o700, exist_ok=True)
+            # WORK_DIR is provisioned by the config module at verifier
+            # startup, before this code runs. Creating it here would
+            # produce an ancestor directory whose own entry is not
+            # fsynced: a crash could silently lose the whole signing
+            # tree. If the parent is missing, mkdtemp fails with a
+            # clear error and the operator fixes the working directory
+            # instead.
+            tmp_dir = tempfile.mkdtemp(dir=parent, prefix=".signing.tmp.")
+            try:
+                os.chmod(tmp_dir, 0o700)
+                os.rename(tmp_dir, key_dir)
+            except OSError as e:
+                try:
+                    os.rmdir(tmp_dir)
+                except OSError:
+                    pass
+                if os.path.isdir(key_dir):
+                    # Another process won the race and published the
+                    # directory while we were preparing our temp. Its
+                    # directory is validated by the existing-directory
+                    # branch on the NEXT call, but we validate here too:
+                    # falling through without checks would accept an
+                    # unknown state. The same owner/mode rules apply.
+                    _prepare_key_dir(key_dir)
+                else:
+                    raise
+            else:
+                # The rename succeeded: this process owns the only
+                # directory at the final path. Fall through to the sync.
+                pass
         except OSError as e:
             raise JwtKeyError(f"cannot create JWT signing key directory {key_dir}: {e}") from e
-        try:
-            os.chmod(key_dir, 0o700)
-        except OSError as e:
-            raise JwtKeyError(f"cannot set permissions on JWT signing key directory {key_dir}: {e}") from e
     # Sync the parent so the directory entry itself is durable, on every
     # path: the rename sync in _persist_key covers the key INSIDE this
     # directory, not the entry of the directory in its parent. Running on
@@ -442,7 +532,7 @@ def _set_kid(jwk: JWK) -> JWK:
 
     The thumbprint is a pure function of the public key, so it is stable
     across re-provisioning of the same key material. The JWKS endpoint
-    (SECENGSP-12709) derives its kids with the same library call.
+    derives its kids with the same library call.
     """
     jwk["kid"] = jwk.thumbprint()
     return jwk
@@ -588,6 +678,94 @@ def generate_signing_key(algorithm: str = "ES256", persist_path: Optional[str] =
         _persist_key(jwk, persist_path)
         logger.info("generated new JWT signing key %s, kid=%s", persist_path, jwk.get("kid"))
     return jwk
+
+
+def derive_issuer(certificate: x509.Certificate, port: int) -> str:
+    """Derive the JWT issuer from a certificate's Subject Alternative Names.
+
+    URI SANs win over DNS SANs and are used verbatim (a URI SAN is an
+    explicit identity intent, e.g. a SPIFFE ID, and is not a hostname --
+    localhost filtering does not apply). Otherwise the first
+    non-localhost DNS SAN becomes ``https://<host>:<port>``. A DNS entry
+    that parses as an IPv6 literal is skipped: brackets would be needed
+    to build a valid URL from it. IP SANs are the last resort: an IPv4
+    SAN becomes ``https://<ip>:<port>`` and an IPv6 SAN becomes
+    ``https://[<ipv6>]:<port>`` (brackets per RFC 3986). They are not
+    filtered -- localhost included -- because an IP is a valid, if not
+    production-ideal, issuer, and CI and test environments commonly use
+    IP-only certificates. When nothing usable is found, JwtSigningError
+    is raised with a remediation naming ``jwt_issuer``.
+    """
+    try:
+        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound as e:
+        raise JwtSigningError(
+            "cannot derive the JWT issuer: the verifier TLS certificate carries no "
+            "Subject Alternative Name extension; set jwt_issuer in the [verifier] section"
+        ) from e
+
+    for uri in san.get_values_for_type(x509.UniformResourceIdentifier):
+        # RFC 5280 requires a URI SAN to have a scheme; _validate_iss also
+        # accepts colon-free strings for explicit jwt_issuer settings
+        # (RFC 7519 StringOrURI allows them), so the scheme requirement
+        # is enforced here, not there. A URI SAN without a colon is not a
+        # valid candidate: it is skipped, not fatal.
+        try:
+            _validate_iss(uri, "the certificate's URI SAN")
+        except JwtSigningError:
+            continue
+        if ":" not in uri:
+            continue
+        return uri
+
+    for dns in san.get_values_for_type(x509.DNSName):
+        if dns.lower().rstrip(".") in LOCALHOST_NAMES:
+            continue
+        try:
+            parses_as_ip = ipaddress.ip_address(dns)
+        except ValueError:
+            parses_as_ip = None
+        if parses_as_ip is not None and parses_as_ip.version == 6:
+            continue
+        # A DNS SAN is a hostname, and it is interpolated into
+        # https://<host>:<port>. The entry is validated AS A HOSTNAME before
+        # interpolation, not just as a StringOrURI: values like
+        # 'verifier.example/path' pass every character-level check and
+        # produce a URL whose authority has no port. One rule per label:
+        # RFC 1123 alphanumerics and hyphen (no leading/trailing hyphen),
+        # labels joined by dots, one optional terminal dot, no other
+        # characters.
+        #
+        # An entry that fails any check is SKIPPED, not fatal: a
+        # certificate can carry a mix of unusable and usable SANs
+        # (keylime's own CA emits the build hostname alongside a
+        # loopback IP), and one bad entry must not block the IP fallback
+        # below. The error only fires when no SAN of any kind is usable.
+        try:
+            _validate_iss(dns, "the certificate's DNS SAN")
+        except JwtSigningError:
+            continue
+        if ":" in dns:
+            continue
+        if _HOSTNAME_RE.fullmatch(dns) is None:
+            continue
+        return f"https://{dns}:{port}"
+
+    for ip_san in san.get_values_for_type(x509.IPAddress):
+        if isinstance(ip_san, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            # A network SAN (e.g. 192.0.2.0/24) is not an individual
+            # address and cannot become a URL authority. Skip it.
+            continue
+        if ip_san.version == 6:
+            return f"https://[{ip_san}]:{port}"
+        return f"https://{ip_san}:{port}"
+
+    raise JwtSigningError(
+        "cannot derive the JWT issuer: no usable Subject Alternative Name was found on the "
+        "verifier TLS certificate (a URI SAN, a non-localhost DNS SAN that is a valid hostname, "
+        "or an IP SAN); set jwt_issuer in the [verifier] section, or provide a certificate "
+        "with a usable Subject Alternative Name"
+    )
 
 
 @contextmanager
@@ -763,8 +941,9 @@ class JwtSigner:
     The signer owns the standard claims and the full protected header:
     caller-supplied ``iss``/``iat``/``nbf``/``exp``/``jti`` values are
     overwritten, and no caller-supplied header material is honored.
-    ``sign()`` refuses to produce tokens until an issuer is set (issuer
-    resolution is SECENGSP-12719's job). The signer keeps its own key,
+    The issuer is fixed at construction (the verifier resolves it at
+    startup, from configuration or the TLS certificate's SANs); a
+    signer without one refuses to sign. The signer keeps its own key,
     rebuilt from the caller's parameters at construction, so later
     changes to the caller-side JWK object cannot move the signer to
     another key or kid.
@@ -813,6 +992,8 @@ class JwtSigner:
 
         self._key = signing_key
         self._algorithm = algorithm
+        if issuer is not None:
+            _validate_iss(issuer, "configuration")
         self._issuer = issuer
         self._expiration_seconds = expiration_seconds
 
@@ -826,6 +1007,7 @@ class JwtSigner:
 
     @issuer.setter
     def issuer(self, value: str) -> None:
+        _validate_iss(value, "configuration")
         self._issuer = value
 
     @property

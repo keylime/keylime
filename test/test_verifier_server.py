@@ -912,7 +912,9 @@ class TestVerifierServerInitJwtSigner(unittest.TestCase):
         os.chmod(key_path, 0o600)
 
         parser = self._KeylimeLikeParser(self.tmp_dir)
-        parser.read_string("[verifier]\n" f"jwt_signing_key = {key_path}\n")
+        parser.read_string(
+            "[verifier]\n" f"jwt_signing_key = {key_path}\n" "jwt_issuer = https://verifier.example.com\n"
+        )
         server = self._server()
         # Patch get_config on the real keylime.config module so the
         # genuine config.get and _get_env code paths execute; only the
