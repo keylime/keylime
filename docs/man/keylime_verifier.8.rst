@@ -77,9 +77,15 @@ Essentials:
   or trailing spaces, or surrounded by double quotes
 - **jwt_signing_algorithm**: JWT signing algorithm (default: ``ES256``). ``none`` and the
   symmetric HS256/HS384/HS512 family are always rejected; algorithm names are case-sensitive
-- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results. While empty,
-  the verifier does not issue signed tokens; deriving it from the verifier TLS certificate
-  Subject Alternative Name is planned
+- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results.
+  When empty, the issuer is derived from the verifier TLS certificate's Subject
+  Alternative Names: a URI SAN is used verbatim, otherwise the first
+  non-localhost DNS SAN becomes ``https://<host>:<https_port>``, and an IP SAN
+  (the last resort, including localhost) becomes ``https://<ip>:<https_port>``.
+  A verifier that can state neither a configured nor a derivable issuer refuses
+  to start; set ``jwt_issuer`` explicitly for production deployments and when
+  running behind a reverse proxy, to avoid pinning an issuer that rotates with
+  certificate renewal
 - **jwt_expiration_seconds**: Lifetime of signed attestation results in seconds (default:
   ``300``)
 - **measured_boot_policy_name**, **measured_boot_imports**, **measured_boot_evaluate**: measured boot policy settings
