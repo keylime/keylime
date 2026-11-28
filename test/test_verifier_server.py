@@ -11,6 +11,7 @@ causing empty HTTP responses and JSON decode errors.
 import ast
 import base64
 import configparser
+import datetime
 import json
 import os
 import re
@@ -18,6 +19,11 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from keylime import jwt
 from keylime.common import states
@@ -619,7 +625,48 @@ class TestVerifierServerInitJwtSigner(unittest.TestCase):
 
     def _server(self):
         # Create instance without calling __init__ to avoid port binding
-        return VerifierServer.__new__(VerifierServer)
+        server = VerifierServer.__new__(VerifierServer)
+        # https_port is a read-only property on the Server base class;
+        # set the name-mangled attribute directly for issuer derivation.
+        # pylint: disable=protected-access
+        server._Server__https_port = 8881
+        return server
+
+    def _write_tls_cert(self, dns_names=(), uri_names=()):
+        """Write a self-signed certificate with the given SANs; returns its path."""
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "verifier-test")])
+        san = x509.SubjectAlternativeName(
+            [x509.DNSName(d) for d in dns_names] + [x509.UniformResourceIdentifier(u) for u in uri_names]
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(san, critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        path = os.path.join(self.tmp_dir, "verifier-cert.pem")
+        with open(path, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        return path
+
+    def _patched_tls_cert(self, cert_path):
+        """Patch web_util.get_tls_options as the wiring sees it.
+
+        web_util reads its own (unpatched) config binding, so patching
+        keylime.web.verifier_server.config does not reach it; the tests
+        patch the path resolution on the module the wiring calls.
+        """
+        return patch(
+            "keylime.web.verifier_server.web_util.get_tls_options",
+            return_value=((cert_path, "unused-key.pem", [], None), True),
+        )
 
     def _patched_config(self, **values):
         mock_config = MagicMock()
@@ -628,7 +675,10 @@ class TestVerifierServerInitJwtSigner(unittest.TestCase):
             "jwt_signing_algorithm": "ES256",
             "jwt_signing_key": "",
             "jwt_signing_key_password": "",
-            "jwt_issuer": "",
+            # The default keeps the key-lifecycle tests off the issuer
+            # derivation path; the issuer tests override it to "" and
+            # patch the TLS certificate.
+            "jwt_issuer": "https://verifier.example.com",
             "jwt_expiration_seconds": "300",
         }
         defaults.update(values)
@@ -670,20 +720,112 @@ class TestVerifierServerInitJwtSigner(unittest.TestCase):
 
         self.assertEqual(first.jwt_signer.kid, second.jwt_signer.kid)
 
-    def test_init_jwt_signer_without_issuer_leaves_signer_unable_to_sign(self):
-        """The signer is instantiated with no issuer and refuses to sign."""
+    def test_init_jwt_signer_without_issuer_derives_from_dns_san(self):
+        """With no jwt_issuer, the issuer comes from the TLS cert's first
+        non-localhost DNS SAN, as https://<host>:<https_port>."""
+        cert = self._write_tls_cert(dns_names=["localhost", "verifier.example.com"])
         server = self._server()
-        with self._patched_config():
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert):
             server._init_jwt_signer()  # pylint: disable=protected-access
 
-        self.assertIsNone(server.jwt_signer.issuer)
-        with self.assertRaises(jwt.JwtSigningError):
-            server.jwt_signer.sign({})
+        self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com:8881")
+        token = server.jwt_signer.sign({})
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        self.assertEqual(claims["iss"], "https://verifier.example.com:8881")
+
+    def test_init_jwt_signer_without_issuer_derives_from_uri_san(self):
+        """A SPIFFE URI SAN is used verbatim as the issuer."""
+        cert = self._write_tls_cert(uri_names=["spiffe://cluster/ns/default/sa/verifier"])
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertEqual(server.jwt_signer.issuer, "spiffe://cluster/ns/default/sa/verifier")
+
+    def test_init_jwt_signer_uri_san_wins_over_dns(self):
+        """When both are present, the URI SAN is the issuer."""
+        cert = self._write_tls_cert(dns_names=["verifier.example.com"], uri_names=["spiffe://example.org/verifier"])
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        self.assertEqual(server.jwt_signer.issuer, "spiffe://example.org/verifier")
+
+    def test_init_jwt_signer_localhost_only_san_refuses_to_start(self):
+        """A certificate with only localhost SANs is a startup error naming jwt_issuer."""
+        cert = self._write_tls_cert(dns_names=["localhost", "127.0.0.1", "::1"])
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_init_jwt_signer_zero_config_autogenerates_and_derives(self):
+        """No jwt_signing_key and no jwt_issuer: the key is auto-generated and
+        the issuer derived (the default deployment story)."""
+        cert = self._write_tls_cert(dns_names=["verifier.example.com"])
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert):
+            server._init_jwt_signer()  # pylint: disable=protected-access
+
+        persisted = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        self.assertTrue(os.path.exists(persisted))
+        self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com:8881")
+
+    def test_init_jwt_signer_no_tls_cert_configured_refuses_to_start(self):
+        """No jwt_issuer and no TLS certificate path: startup error naming jwt_issuer."""
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(None):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_init_jwt_signer_unreadable_cert_refuses_to_start(self):
+        """A certificate file that cannot be parsed is a startup error naming jwt_issuer."""
+        bad = os.path.join(self.tmp_dir, "not-a-cert.pem")
+        with open(bad, "wb") as f:
+            f.write(b"this is not a certificate")
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(bad):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_init_jwt_signer_malformed_san_converted_to_clear_error(self):
+        """A SAN-content parse failure inside derive_issuer (duplicate
+        extensions, exotic general names, malformed ASN.1 -- exception
+        types the wiring does not enumerate) becomes the actionable
+        JwtSigningError instead of a raw traceback."""
+        cert = self._write_tls_cert(dns_names=["verifier.example.com"])
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert), patch(
+            "keylime.jwt.derive_issuer", side_effect=ValueError("malformed SAN extension")
+        ):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_issuer", str(ctx.exception))
+        self.assertIn("could not be processed", str(ctx.exception))
+
+    def test_init_jwt_signer_unexpected_derive_error_converted(self):
+        """Even a non-ValueError exception from derive_issuer is converted,
+        not escaped raw (e.g. cryptography's DuplicateExtension or
+        UnsupportedGeneralNameType, which do not subclass ValueError)."""
+        cert = self._write_tls_cert(dns_names=["verifier.example.com"])
+        server = self._server()
+        with self._patched_config(jwt_issuer=""), self._patched_tls_cert(cert), patch(
+            "keylime.jwt.derive_issuer", side_effect=KeyError("general_name")
+        ):
+            with self.assertRaises(jwt.JwtSigningError) as ctx:
+                server._init_jwt_signer()  # pylint: disable=protected-access
+        self.assertIn("jwt_issuer", str(ctx.exception))
 
     def test_init_jwt_signer_with_configured_issuer_signs(self):
-        """A configured jwt_issuer produces a signer that signs tokens carrying it."""
+        """A configured jwt_issuer produces a signer that signs tokens carrying it,
+        and wins over any SAN the TLS certificate carries."""
+        cert = self._write_tls_cert(dns_names=["san-should-not-win.example.com"])
         server = self._server()
-        with self._patched_config(jwt_issuer="https://verifier.example.com"):
+        with self._patched_config(jwt_issuer="https://verifier.example.com"), self._patched_tls_cert(cert):
             server._init_jwt_signer()  # pylint: disable=protected-access
 
         self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com")
@@ -708,7 +850,7 @@ class TestVerifierServerInitJwtSigner(unittest.TestCase):
             "jwt_signing_algorithm = \n"
             "jwt_signing_key = \n"
             "jwt_signing_key_password = \n"
-            "jwt_issuer = \n"
+            "jwt_issuer = https://verifier.example.com\n"
             "jwt_expiration_seconds = \n"
         )
         server = self._server()
@@ -717,18 +859,21 @@ class TestVerifierServerInitJwtSigner(unittest.TestCase):
 
         self.assertEqual(server.jwt_signer.algorithm, "ES256")
         self.assertIsNotNone(server.jwt_signer.kid)  # key auto-generated
-        self.assertIsNone(server.jwt_signer.issuer)
+        self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com")
 
     def test_init_jwt_signer_absent_options_fall_back(self):
-        """A config without any jwt_* options (pre-2.6) uses the defaults."""
+        """A config without any jwt_* options (pre-2.6) uses the defaults,
+        including SAN-derived issuer."""
         parser = self._KeylimeLikeParser(self.tmp_dir)
         parser.read_string("[verifier]\nuuid = some-verifier\n")
+        cert = self._write_tls_cert(dns_names=["verifier.example.com"])
         server = self._server()
-        with patch("keylime.web.verifier_server.config", parser):
+        with patch("keylime.web.verifier_server.config", parser), self._patched_tls_cert(cert):
             server._init_jwt_signer()  # pylint: disable=protected-access
 
         self.assertEqual(server.jwt_signer.algorithm, "ES256")
         self.assertIsNotNone(server.jwt_signer.kid)
+        self.assertEqual(server.jwt_signer.issuer, "https://verifier.example.com:8881")
 
     def test_init_jwt_signer_invalid_expiration_leaves_persisted_key_unchanged(self):
         """An out-of-bounds expiration fails startup BEFORE key resolution:

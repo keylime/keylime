@@ -394,10 +394,15 @@ jwt_signing_key_password = {{ verifier.jwt_signing_key_password }}
 jwt_signing_algorithm = {{ verifier.jwt_signing_algorithm }}
 
 # Issuer URI for the iss claim of the signed attestation results (e.g.,
-# https://verifier.example.com). Leave empty for now and the verifier
-# will not issue any tokens until an issuer is configured; deriving the
-# issuer from the verifier TLS certificate's Subject Alternative Name
-# when this option is empty is planned for a future update.
+# https://verifier.example.com). When empty, the verifier derives the
+# issuer at startup from its own TLS certificate's Subject Alternative
+# Names: a URI SAN (e.g. a SPIFFE ID) is used as-is, otherwise the first
+# non-localhost DNS SAN becomes https://<host>:<https_port>. If nothing
+# usable is found, the verifier refuses to start. Set this explicitly in
+# production and whenever the verifier runs behind a reverse proxy: a
+# SAN-derived issuer changes with certificate renewal or hostname
+# changes, and relying parties that pinned the issuer would reject the
+# new tokens.
 jwt_issuer = {{ verifier.jwt_issuer }}
 
 # Lifetime of the signed attestation results, in seconds.
