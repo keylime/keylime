@@ -25,6 +25,7 @@ from keylime.jwt import (
     JwtKeyIncompatibleError,
     JwtSigner,
     JwtSigningError,
+    derive_issuer,
     generate_signing_key,
     load_signing_key,
     resolve_signing_key,
@@ -972,6 +973,143 @@ class JwtKeyLifecycleTest(unittest.TestCase):
         with self.assertRaises(JwtKeyError) as ctx:
             resolve_signing_key(None, None, "ES256", os.path.join(signing_dir, "jwt_signing_key.pem"))
         self.assertIn("lock file", str(ctx.exception))
+
+
+class DeriveIssuerTest(unittest.TestCase):
+    """Issuer derivation from certificate SANs (URI over DNS, localhost
+    filtered, fail-closed with a jwt_issuer remediation)."""
+
+    @staticmethod
+    def _cert(dns_names=(), uri_names=()):
+        """Build a self-signed certificate with the given SAN lists."""
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "issuer-test")])
+        san = x509.SubjectAlternativeName(
+            [x509.DNSName(d) for d in dns_names] + [x509.UniformResourceIdentifier(u) for u in uri_names]
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(san, critical=False)
+            .sign(key, hashes.SHA256())
+        )
+
+    def test_uri_san_used_verbatim(self):
+        self.assertEqual(
+            derive_issuer(self._cert(uri_names=["spiffe://cluster/ns/default/sa/verifier"]), 8881),
+            "spiffe://cluster/ns/default/sa/verifier",
+        )
+
+    def test_dns_san_becomes_https_url_with_port(self):
+        self.assertEqual(
+            derive_issuer(self._cert(dns_names=["verifier.example.com"]), 8881),
+            "https://verifier.example.com:8881",
+        )
+
+    def test_uri_san_wins_over_dns(self):
+        cert = self._cert(dns_names=["verifier.example.com"], uri_names=["spiffe://example.org/verifier"])
+        self.assertEqual(derive_issuer(cert, 8881), "spiffe://example.org/verifier")
+
+    def test_localhost_only_sans_rejected(self):
+        for names in [("localhost",), ("127.0.0.1",), ("::1",), ("localhost", "127.0.0.1", "::1")]:
+            with self.assertRaises(JwtSigningError) as ctx:
+                derive_issuer(self._cert(dns_names=names), 8881)
+            self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_first_non_localhost_dns_wins(self):
+        cert = self._cert(dns_names=["localhost", "keylime.local"])
+        self.assertEqual(derive_issuer(cert, 8881), "https://keylime.local:8881")
+
+    def test_missing_san_extension_rejected(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "issuer-test")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(cert, 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_empty_san_lists_rejected(self):
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(), 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_ipv6_literal_dns_entry_skipped(self):
+        # A DNS SAN carrying an IPv6 literal cannot build a valid URL
+        # without brackets; the entry is skipped and the next usable name
+        # wins (here: none, so the derivation fails closed).
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(dns_names=["2001:db8::1"]), 8881)
+        self.assertEqual(
+            derive_issuer(self._cert(dns_names=["2001:db8::1", "keylime.local"]), 8881),
+            "https://keylime.local:8881",
+        )
+
+    def test_empty_dns_san_rejected(self):
+        # An empty DNS SAN would derive the identity-less "https://:port";
+        # it fails closed with the SAN named as the source.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=[""]), 8881)
+        self.assertIn("DNS SAN", str(ctx.exception))
+
+    def test_whitespace_dns_san_rejected(self):
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["verifier .example.com"]), 8881)
+        self.assertIn("DNS SAN", str(ctx.exception))
+
+    def test_colon_bearing_dns_san_rejected(self):
+        # A colon cannot appear in a DNS name and would corrupt the
+        # https://host:port form; the JwtSigner backstop does not catch
+        # this class, so derive_issuer must.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["host.example.com:9999"]), 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_localhost_matching_is_case_insensitive(self):
+        # RFC 4343: DNS is case-insensitive; a trailing dot is the
+        # absolute-domain spelling. Both must filter like localhost.
+        cert = self._cert(dns_names=["LOCALHOST", "keylime.local"])
+        self.assertEqual(derive_issuer(cert, 8881), "https://keylime.local:8881")
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["localhost."]), 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_uri_san_with_control_characters_rejected(self):
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(uri_names=["spiffe://example.org/ver\x01ifier"]), 8881)
+        self.assertIn("StringOrURI", str(ctx.exception))
+
+    def test_uri_san_with_whitespace_rejected(self):
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(uri_names=["spiffe://example.org/ver ifier"]), 8881)
+        self.assertIn("StringOrURI", str(ctx.exception))
+
+    def test_signer_rejects_configured_issuer_with_control_characters(self):
+        jwk = generate_signing_key("ES256")
+        with self.assertRaises(JwtSigningError) as ctx:
+            JwtSigner(jwk, issuer="https://verifier.example.com/\x1f")
+        self.assertIn("StringOrURI", str(ctx.exception))
+
+    def test_signer_rejects_configured_issuer_with_whitespace(self):
+        jwk = generate_signing_key("ES256")
+        with self.assertRaises(JwtSigningError) as ctx:
+            JwtSigner(jwk, issuer="https://verifier .example.com")
+        self.assertIn("StringOrURI", str(ctx.exception))
 
 
 if __name__ == "__main__":

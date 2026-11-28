@@ -11,9 +11,11 @@ as specified by enhancement-133 (EAT/EAR signed results). It owns:
 - the standard claims (``iss``, ``iat``, ``nbf``, ``exp``, ``jti``)
   and the ``kid`` header, derived as an RFC 7638 JWK thumbprint.
 
-The JWKS endpoint (SECENGSP-12709) and issuer resolution (SECENGSP-12719)
-are handled elsewhere; until an issuer is set, ``JwtSigner.sign()``
-refuses to produce tokens.
+The JWKS endpoint that publishes the public keys is a separate change.
+Issuer identity is resolved by the verifier at startup, either from the
+``jwt_issuer`` option or, when that is unset, derived from the verifier
+TLS certificate's Subject Alternative Names (see ``derive_issuer``); a
+signer constructed without an issuer refuses to sign.
 
 The signer is initialized by the ``keylime_verifier`` entrypoint
 (``keylime.cmd.verifier:main``) before workers are forked; the legacy
@@ -24,6 +26,7 @@ import base64
 import copy
 import errno
 import fcntl
+import ipaddress
 import json
 import os
 import stat
@@ -33,6 +36,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from cryptography import x509
 from jwcrypto.common import JWException
 from jwcrypto.jwk import JWK
 from jwcrypto.jws import JWS
@@ -113,6 +117,13 @@ TOKEN_TYPE = "JWT"
 AUTOGEN_KEY_DIRNAME = "signing"
 AUTOGEN_KEY_FILENAME = "jwt_signing_key.pem"
 
+# DNS names never used for a derived issuer: an identity built on localhost
+# is no identity. A best-effort hygiene filter, not a security control --
+# bypassing it requires the same root access that sets jwt_issuer directly.
+# The comparison is case-insensitive and ignores a trailing dot (RFC 4343
+# DNS semantics), so LOCALHOST and "localhost." are filtered like localhost.
+LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
 
 class JwtSigningError(Exception):
     """Raised when JWT signing cannot be performed or configured."""
@@ -158,6 +169,24 @@ def _validate_algorithm(algorithm: str) -> str:
             f"JWT signing algorithm '{algorithm}' is not allowed: 'none' and symmetric (HS*) algorithms are denied"
         )
     return algorithm
+
+
+def _validate_iss(value: str, source: str) -> None:
+    """Reject issuer values that cannot appear in an ``iss`` claim.
+
+    Control characters (C0/C1, including DEL), whitespace and empty
+    values are rejected. This is the one rule every issuer path goes
+    through, whether the value came from configuration or from a
+    certificate SAN. It is a hygiene floor, not full RFC 7519
+    StringOrURI validation: a colon-bearing value is not checked for
+    being a valid URI.
+    """
+    if not value:
+        raise JwtSigningError(f"JWT issuer from {source} must not be empty")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or c.isspace() for c in value):
+        raise JwtSigningError(
+            f"JWT issuer from {source} is not a valid StringOrURI (contains control characters or whitespace): {value!r}"
+        )
 
 
 def _check_asymmetric(jwk: JWK) -> None:
@@ -403,7 +432,7 @@ def _set_kid(jwk: JWK) -> JWK:
 
     The thumbprint is a pure function of the public key, so it is stable
     across re-provisioning of the same key material. The JWKS endpoint
-    (SECENGSP-12709) derives its kids with the same library call.
+    derives its kids with the same library call.
     """
     jwk["kid"] = jwk.thumbprint()
     return jwk
@@ -551,6 +580,59 @@ def generate_signing_key(algorithm: str = "ES256", persist_path: Optional[str] =
     return jwk
 
 
+def derive_issuer(certificate: x509.Certificate, port: int) -> str:
+    """Derive the JWT issuer from a certificate's Subject Alternative Names.
+
+    URI SANs win over DNS SANs and are used verbatim (a URI SAN is an
+    explicit identity intent, e.g. a SPIFFE ID, and is not a hostname --
+    localhost filtering does not apply). Otherwise the first
+    non-localhost DNS SAN becomes ``https://<host>:<port>``. A DNS entry
+    that parses as an IPv6 literal is skipped: brackets would be needed
+    to build a valid URL from it. IP-address SANs are never consulted.
+    When nothing usable is found, JwtSigningError is raised with a
+    remediation naming ``jwt_issuer``.
+    """
+    try:
+        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound as e:
+        raise JwtSigningError(
+            "cannot derive the JWT issuer: the verifier TLS certificate carries no "
+            "Subject Alternative Name extension; set jwt_issuer in the [verifier] section"
+        ) from e
+
+    for uri in san.get_values_for_type(x509.UniformResourceIdentifier):
+        _validate_iss(uri, "the certificate's URI SAN")
+        return uri
+
+    for dns in san.get_values_for_type(x509.DNSName):
+        if dns.lower().rstrip(".") in LOCALHOST_NAMES:
+            continue
+        try:
+            parses_as_ip = ipaddress.ip_address(dns)
+        except ValueError:
+            parses_as_ip = None
+        if parses_as_ip is not None and parses_as_ip.version == 6:
+            continue
+        # A DNS SAN is a hostname. Empty, whitespace-bearing or
+        # control-character entries, and an embedded colon (which cannot
+        # appear in a DNS name and would corrupt the https://host:port
+        # form), fail closed here rather than reaching the signed iss
+        # claim -- every other issuer path applies the same rule.
+        _validate_iss(dns, "the certificate's DNS SAN")
+        if ":" in dns:
+            raise JwtSigningError(
+                f"cannot derive the JWT issuer: DNS SAN {dns!r} is not a valid DNS name "
+                "(contains ':'); set jwt_issuer in the [verifier] section"
+            )
+        return f"https://{dns}:{port}"
+
+    raise JwtSigningError(
+        "cannot derive the JWT issuer: the verifier TLS certificate has no URI SAN and "
+        "no non-localhost DNS SAN; set jwt_issuer in the [verifier] section, or provide "
+        "a certificate with a usable Subject Alternative Name"
+    )
+
+
 @contextmanager
 def _autogen_key_lock(autogen_path: str) -> Iterator[None]:
     """Serialize signing-key resolution across processes sharing the path.
@@ -694,8 +776,9 @@ class JwtSigner:
     The signer owns the standard claims and the full protected header:
     caller-supplied ``iss``/``iat``/``nbf``/``exp``/``jti`` values are
     overwritten, and no caller-supplied header material is honored.
-    ``sign()`` refuses to produce tokens until an issuer is set (issuer
-    resolution is SECENGSP-12719's job). The signing key is copied at
+    The issuer is fixed at construction (the verifier resolves it at
+    startup, from configuration or the TLS certificate's SANs); a
+    signer without one refuses to sign. The signing key is copied at
     construction: jwcrypto keys are mutable, so later changes to the
     caller's JWK object cannot move the signer to another key or kid.
     """
@@ -735,6 +818,8 @@ class JwtSigner:
 
         self._key = signing_key
         self._algorithm = algorithm
+        if issuer is not None:
+            _validate_iss(issuer, "configuration")
         self._issuer = issuer
         self._expiration_seconds = expiration_seconds
 
@@ -748,6 +833,7 @@ class JwtSigner:
 
     @issuer.setter
     def issuer(self, value: str) -> None:
+        _validate_iss(value, "configuration")
         self._issuer = value
 
     @property
