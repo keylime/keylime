@@ -46,7 +46,9 @@ class VerifierAgent(PersistableModel):
 
         # Track consecutive attestation failures for exponential backoff (per enhancement #103)
         cls._field("consecutive_attestation_failures", Integer, nullable=True)
-        cls._field("total_attestation_failures", Integer, nullable=True)
+        cls._field(
+            "total_attestation_failures", Integer, nullable=True, column_kwargs={"default": 0, "server_default": "0"}
+        )
 
         # ------------------------------------------------------------------ #
         # PULL-MODE ONLY FIELDS:

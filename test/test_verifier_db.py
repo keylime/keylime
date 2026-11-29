@@ -271,3 +271,94 @@ class TestVerfierDB(unittest.TestCase):
             # Use setattr to avoid linter issues
             setattr(updated_agent, "port", original_port)
             session.add(updated_agent)
+
+    def test_13_total_attestation_failures_defaults_and_explicit(self):
+        """New VerfierMain rows default total_attestation_failures to 0 and preserve explicit values."""
+        default_agent = self.session.query(VerfierMain).filter_by(agent_id=agent_id).one()
+        self.assertEqual(default_agent.total_attestation_failures, 0)
+
+        explicit_data = dict(test_data)
+        explicit_data["agent_id"] = "explicit-failures-agent"
+        explicit_data["total_attestation_failures"] = 5
+        self.session.add(VerfierMain(**explicit_data))
+        self.session.commit()
+
+        explicit_agent = self.session.query(VerfierMain).filter_by(agent_id="explicit-failures-agent").one()
+        self.assertEqual(explicit_agent.total_attestation_failures, 5)
+
+
+class TestTotalAttestationFailuresMigration(unittest.TestCase):
+    """Test Alembic migration b4928a5f4548 default, backfill, nullable, and downgrade."""
+
+    def test_migration_upgrade_backfill_default_and_downgrade(self):
+        import os  # pylint: disable=import-outside-toplevel
+        import tempfile  # pylint: disable=import-outside-toplevel
+        from unittest.mock import patch  # pylint: disable=import-outside-toplevel
+
+        from alembic import command  # pylint: disable=import-outside-toplevel
+        from alembic.config import Config  # pylint: disable=import-outside-toplevel
+        from sqlalchemy import inspect, text  # pylint: disable=import-outside-toplevel
+
+        import keylime  # pylint: disable=import-outside-toplevel
+
+        migrations_dir = os.path.join(os.path.dirname(keylime.__file__), "migrations")
+        alembic_ini = os.path.join(migrations_dir, "alembic.ini")
+
+        with tempfile.NamedTemporaryFile(suffix=".sqlite") as db_file:
+            db_url = f"sqlite:///{db_file.name}"
+            engine = create_engine(db_url)
+            cfg = Config(alembic_ini)
+            cfg.set_main_option("script_location", migrations_dir)
+            cfg.set_main_option("sqlalchemy.url", db_url)
+            cfg.cmd_opts = type("CmdOpts", (), {"x": ["db=cloud_verifier"]})()
+
+            with patch("keylime.db.keylime_db.make_engine", return_value=engine):
+                # Upgrade to revision immediately before b4928a5f4548
+                command.upgrade(cfg, "a59cc9366774")
+
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("INSERT INTO verifiermain (agent_id, operational_state) " "VALUES ('legacy-agent', 3)")
+                    )
+
+                # Upgrade through b4928a5f4548
+                command.upgrade(cfg, "b4928a5f4548")
+
+                inspector = inspect(engine)
+                cols = {c["name"]: c for c in inspector.get_columns("verifiermain")}
+                self.assertIn("total_attestation_failures", cols)
+                self.assertTrue(cols["total_attestation_failures"]["nullable"])
+
+                with engine.begin() as conn:
+                    legacy_val = conn.execute(
+                        text("SELECT total_attestation_failures FROM verifiermain WHERE agent_id = 'legacy-agent'")
+                    ).scalar_one()
+                    self.assertEqual(legacy_val, 0)
+
+                    # New row inserted without specifying column gets server default 0
+                    conn.execute(
+                        text("INSERT INTO verifiermain (agent_id, operational_state) " "VALUES ('new-agent', 3)")
+                    )
+                    new_val = conn.execute(
+                        text("SELECT total_attestation_failures FROM verifiermain WHERE agent_id = 'new-agent'")
+                    ).scalar_one()
+                    self.assertEqual(new_val, 0)
+
+                    # Explicit NULL remains allowed for backward compatibility
+                    conn.execute(
+                        text(
+                            "INSERT INTO verifiermain (agent_id, operational_state, total_attestation_failures) "
+                            "VALUES ('null-agent', 3, NULL)"
+                        )
+                    )
+                    null_val = conn.execute(
+                        text("SELECT total_attestation_failures FROM verifiermain WHERE agent_id = 'null-agent'")
+                    ).scalar_one()
+                    self.assertIsNone(null_val)
+
+                # Downgrade removes the column cleanly
+                command.downgrade(cfg, "a59cc9366774")
+                inspector = inspect(engine)
+                cols_after = {c["name"] for c in inspector.get_columns("verifiermain")}
+                self.assertNotIn("total_attestation_failures", cols_after)
+            engine.dispose()

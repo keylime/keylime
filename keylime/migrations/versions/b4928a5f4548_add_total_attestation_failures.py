@@ -33,7 +33,11 @@ def downgrade_registrar():
 
 
 def upgrade_cloud_verifier():
-    op.add_column("verifiermain", sa.Column("total_attestation_failures", sa.Integer, nullable=True))
+    op.add_column(
+        "verifiermain",
+        sa.Column("total_attestation_failures", sa.Integer, nullable=True, server_default="0"),
+    )
+    op.execute("UPDATE verifiermain SET total_attestation_failures = 0 WHERE total_attestation_failures IS NULL")
 
 
 def downgrade_cloud_verifier():
