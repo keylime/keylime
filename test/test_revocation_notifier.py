@@ -50,7 +50,8 @@ class TestWebhookRetries(unittest.TestCase):
             workers.append(worker)
             return worker
 
-        with patch.object(revocation_notifier.threading, "Thread", side_effect=create_thread):
+        with patch.object(revocation_notifier, "threading", wraps=threading) as worker_threading:
+            worker_threading.Thread.side_effect = create_thread
             with patch.object(revocation_notifier.time, "sleep") as sleep:
                 self.manager.notify_webhook({"type": "revocation", "agent_id": "test-agent"})
                 self.assertEqual(len(workers), 1)
