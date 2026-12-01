@@ -9,6 +9,8 @@ Tests cover:
 
 # pylint: disable=protected-access
 
+import base64
+import json
 import unittest
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -16,6 +18,7 @@ from unittest.mock import MagicMock, patch
 from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
 
 from keylime import cloud_verifier_tornado
+from keylime.cloud_verifier_tornado import VerifyEvidenceHandler
 
 
 class TestPendingEventRegistry(unittest.TestCase):
@@ -452,6 +455,63 @@ class TestBulkGetHandlerRaceCondition(unittest.TestCase):
         self.assertIn("agent-ccc", result)
 
 
+class TestVerifyEvidenceDispatch(unittest.TestCase):
+    """Verify the evidence-type dispatch and the SEV-SNP verification wrapper."""
+
+    def _handler(self, body):
+        handler = VerifyEvidenceHandler.__new__(VerifyEvidenceHandler)
+        handler.request = MagicMock()
+        handler.request.uri = "/v2.1/verify/evidence"
+        handler.request.path = "/v2.1/verify/evidence"
+        handler.request.body = json.dumps(body).encode()
+        handler._req_handler_override = MagicMock()
+        return handler
+
+    def test_post_dispatches_tpm_evidence(self):
+        """tpm evidence is verified through _tpm_verify and its claims returned."""
+        handler = self._handler({"type": "tpm", "data": {"quote": "q"}})
+        with (
+            patch("keylime.cloud_verifier_tornado.web_util.get_restful_params", return_value={"verify": "evidence"}),
+            patch.object(VerifyEvidenceHandler, "_tpm_verify", return_value=({"claim": 1}, None)) as mock_tpm,
+            patch.object(VerifyEvidenceHandler, "_tee_verify") as mock_tee,
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+        ):
+            handler.post()
+
+        mock_tpm.assert_called_once_with({"quote": "q"})
+        mock_tee.assert_not_called()
+        self.assertEqual(mock_echo.call_args[0][3]["claims"], {"claim": 1})
+
+    def test_post_dispatches_tee_evidence(self):
+        """tee evidence is verified through _tee_verify and its claims returned."""
+        handler = self._handler({"type": "tee", "data": {"tee": "snp"}})
+        with (
+            patch("keylime.cloud_verifier_tornado.web_util.get_restful_params", return_value={"verify": "evidence"}),
+            patch.object(VerifyEvidenceHandler, "_tpm_verify") as mock_tpm,
+            patch.object(VerifyEvidenceHandler, "_tee_verify", return_value=({"claim": 2}, None)) as mock_tee,
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+        ):
+            handler.post()
+
+        mock_tee.assert_called_once_with({"tee": "snp"})
+        mock_tpm.assert_not_called()
+        self.assertEqual(mock_echo.call_args[0][3]["claims"], {"claim": 2})
+
+    def test_sev_snp_verify_returns_snp_claims(self):
+        """_sev_snp_verify forwards the decoded report and returns the claims from snp.verify_attestation."""
+        handler = VerifyEvidenceHandler.__new__(VerifyEvidenceHandler)
+        report = b"snp-report-bytes"
+        data = {"snp-report": base64.b64encode(report).decode("ascii")}
+        with patch(
+            "keylime.cloud_verifier_tornado.snp.verify_attestation", return_value=({"snp": "claim"}, None)
+        ) as mock:
+            claims, failure = handler._sev_snp_verify(data, b"nonce", b"x", b"y")
+
+        mock.assert_called_once_with(report, b"nonce", b"x", b"y")
+        self.assertEqual(claims, {"snp": "claim"})
+        self.assertIsNone(failure)
+
+
 class TestProcessAgentFailureCounter(unittest.IsolatedAsyncioTestCase):
     """Verify legacy PULL poller increments and persists total_attestation_failures."""
 
@@ -515,6 +575,17 @@ class TestProcessAgentFailureCounter(unittest.IsolatedAsyncioTestCase):
                 "total_attestation_failures": row.total_attestation_failures,
                 "consecutive_attestation_failures": row.consecutive_attestation_failures,
             }
+
+    def test_from_db_obj_includes_total_attestation_failures(self):
+        """_from_db_obj exposes the counter so polled agents read it from the database row."""
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        with self.session_manager.session_context(self.engine) as session:
+            row = session.query(VerfierMain).filter_by(agent_id=self.agent_id).one()
+
+        agent = cloud_verifier_tornado._from_db_obj(row)
+
+        self.assertEqual(agent["total_attestation_failures"], 0)
 
     async def test_failed_and_invalid_quote_increment_and_persist(self):
         """FAILED and INVALID_QUOTE each increment total_attestation_failures once and persist atomically."""

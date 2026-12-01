@@ -318,7 +318,7 @@ class TestTotalAttestationFailuresMigration(unittest.TestCase):
 
                 with engine.begin() as conn:
                     conn.execute(
-                        text("INSERT INTO verifiermain (agent_id, operational_state) " "VALUES ('legacy-agent', 3)")
+                        text("INSERT INTO verifiermain (agent_id, operational_state) VALUES ('legacy-agent', 3)")
                     )
 
                 # Upgrade through b4928a5f4548
@@ -336,9 +336,7 @@ class TestTotalAttestationFailuresMigration(unittest.TestCase):
                     self.assertEqual(legacy_val, 0)
 
                     # New row inserted without specifying column gets server default 0
-                    conn.execute(
-                        text("INSERT INTO verifiermain (agent_id, operational_state) " "VALUES ('new-agent', 3)")
-                    )
+                    conn.execute(text("INSERT INTO verifiermain (agent_id, operational_state) VALUES ('new-agent', 3)"))
                     new_val = conn.execute(
                         text("SELECT total_attestation_failures FROM verifiermain WHERE agent_id = 'new-agent'")
                     ).scalar_one()

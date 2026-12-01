@@ -368,5 +368,42 @@ class TestPersistableModelWithAssociations(unittest.TestCase):
         # pylint: enable=no-member
 
 
+class ColumnKwargsItem(PersistableModel):
+    """Model that passes column_kwargs to cls._field (regression test)"""
+
+    @classmethod
+    def _schema(cls):
+        cls._persist_as("column_kwargs_items")
+        cls._id("id", Integer)
+        cls._field(  # pylint: disable=unexpected-keyword-arg
+            "count", Integer, nullable=True, column_kwargs={"default": 0, "server_default": "0"}
+        )
+
+
+class TestColumnKwargs(unittest.TestCase):
+    """Regression tests for column_kwargs passed to cls._field"""
+
+    @classmethod
+    def setUpClass(cls):
+        """Set up database schema once for all tests"""
+        # pylint: disable=protected-access
+        if not db_manager._engine:
+            db_manager._engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+            db_manager._registry = registry()
+            db_manager._service = "test"
+        # pylint: enable=protected-access
+
+        ColumnKwargsItem.process_schema()
+
+    def test_field_with_column_kwargs_processes_schema(self):
+        """Passing column_kwargs to cls._field must not raise TypeError."""
+        # Before the fix, _make_field forwarded column_kwargs twice and schema processing
+        # raised "got multiple values for keyword argument 'column_kwargs'".
+        ColumnKwargsItem.process_schema()
+
+        column = ColumnKwargsItem.db_table.c["count"]
+        self.assertEqual(column.server_default.arg, "0")
+
+
 if __name__ == "__main__":
     unittest.main()
