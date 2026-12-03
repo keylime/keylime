@@ -109,7 +109,9 @@ adjust:
      - /regression/cve-2023-38201
      - /regression/CVE-2023-3674
      - /regression/CVE-2025-13609
+     - /regression/issue-1225-agent-unwrapping-EK-cert
      - /regression/issue-1380-agent-removed-and-re-added
+     - /regression/issue-1891-ek-cert-octet-string
      - /regression/keylime-agent-option-override-through-envvar
      - /regression/db-connection-leak-reproducer
      - /regression/cannot-use-mTLS-cert-on-verifier-api-endpoint/*
