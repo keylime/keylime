@@ -288,6 +288,7 @@ def _from_db_obj(agent_db_obj: VerfierMain) -> Dict[str, Any]:
         "mtls_cert",
         "ak_tpm",
         "attestation_count",
+        "total_attestation_failures",
         "last_received_quote",
         "last_successful_attestation",
         "tpm_clockinfo",
@@ -943,6 +944,7 @@ class AgentsHandler(BaseHandler):
                             "verifier", "uuid", fallback=cloud_verifier_common.DEFAULT_VERIFIER_ID
                         ),
                         "attestation_count": 0,
+                        "total_attestation_failures": 0,
                         "last_received_quote": 0,
                         "last_successful_attestation": 0,
                         "accept_attestations": True,
@@ -1922,10 +1924,10 @@ class VerifyEvidenceHandler(BaseHandler):
 
         try:
             if evidence_type == "tpm":
-                (claims, attestation_failure) = self._tpm_verify(data)
+                claims, attestation_failure = self._tpm_verify(data)
                 attestation_response["claims"] = claims
             elif evidence_type == "tee":
-                (claims, attestation_failure) = self._tee_verify(data)
+                claims, attestation_failure = self._tee_verify(data)
                 attestation_response["claims"] = claims
             else:
                 web_util.echo_json_response(self.req_handler, 400, "invalid evidence type")
@@ -2143,7 +2145,7 @@ class VerifyEvidenceHandler(BaseHandler):
             return (claims, failure)
 
         try:
-            (claims, failure) = snp.verify_attestation(report, nonce, x_b64, y_b64)
+            claims, failure = snp.verify_attestation(report, nonce, x_b64, y_b64)
 
             return (claims, failure)
         except Exception as e:
@@ -2633,11 +2635,28 @@ async def process_agent(
         # storing the agent data in the DB
         timeout = agent.get("request_timeout", DEFAULT_TIMEOUT)
 
+        stored_total = getattr(stored_agent, "total_attestation_failures", None) or 0
+        is_attestation_failure = new_operational_state == states.INVALID_QUOTE or (
+            new_operational_state == states.FAILED
+            and main_agent_operational_state not in (states.PROVIDE_V, states.PROVIDE_V_RETRY)
+        )
+
         # If failed during processing, log regardless and drop it on the floor
         # The administration application (tenant) can GET the status and act accordingly (delete/retry/etc).
         if new_operational_state in (states.FAILED, states.INVALID_QUOTE):
             assert failure, "States FAILED and INVALID QUOTE should only be reached with a failure message"
             assert failure.highest_severity
+
+            if is_attestation_failure:
+                if not getattr(failure, "_total_failures_counted", False):
+                    agent["total_attestation_failures"] = stored_total + 1
+                    setattr(failure, "_total_failures_counted", True)
+                else:
+                    agent["total_attestation_failures"] = max(
+                        stored_total, agent.get("total_attestation_failures") or 0
+                    )
+            else:
+                agent["total_attestation_failures"] = stored_total
 
             if agent.get("severity_level") is None or agent["severity_level"] < failure.highest_severity.severity:
                 assert failure.highest_severity_event
@@ -2670,6 +2689,9 @@ async def process_agent(
                     if rows == 0:
                         _complete_deletion_if_terminated(agent["agent_id"])
                         return
+
+        else:
+            agent["total_attestation_failures"] = stored_total
 
         # propagate all state, but remove none DB keys first (using exclude_db)
         try:
