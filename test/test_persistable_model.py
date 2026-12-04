@@ -15,6 +15,7 @@ import unittest
 
 from sqlalchemy import asc, create_engine, desc
 from sqlalchemy.orm import registry
+from sqlalchemy.schema import DefaultClause
 
 from keylime.models.base import Integer, PersistableModel, String, db_manager
 from keylime.models.base.errors import QueryInvalid
@@ -402,7 +403,9 @@ class TestColumnKwargs(unittest.TestCase):
         ColumnKwargsItem.process_schema()
 
         column = ColumnKwargsItem.db_table.c["count"]
-        self.assertEqual(column.server_default.arg, "0")
+        server_default = column.server_default
+        assert isinstance(server_default, DefaultClause)
+        self.assertEqual(server_default.arg, "0")
 
 
 if __name__ == "__main__":

@@ -293,6 +293,7 @@ class TestTotalAttestationFailuresMigration(unittest.TestCase):
     def test_migration_upgrade_backfill_default_and_downgrade(self):
         import os  # pylint: disable=import-outside-toplevel
         import tempfile  # pylint: disable=import-outside-toplevel
+        from argparse import Namespace  # pylint: disable=import-outside-toplevel
         from unittest.mock import patch  # pylint: disable=import-outside-toplevel
 
         from alembic import command  # pylint: disable=import-outside-toplevel
@@ -310,7 +311,7 @@ class TestTotalAttestationFailuresMigration(unittest.TestCase):
             cfg = Config(alembic_ini)
             cfg.set_main_option("script_location", migrations_dir)
             cfg.set_main_option("sqlalchemy.url", db_url)
-            cfg.cmd_opts = type("CmdOpts", (), {"x": ["db=cloud_verifier"]})()
+            cfg.cmd_opts = Namespace(x=["db=cloud_verifier"])
 
             with patch("keylime.db.keylime_db.make_engine", return_value=engine):
                 # Upgrade to revision immediately before b4928a5f4548
