@@ -119,7 +119,9 @@ its certificate as described above or firewalling it from the network, etc.
 
 The `action_list` file in the zip file names the revocation actions delivered in
 the payload. Entries are separated by commas, spaces or newlines, and the list may be
-wrapped in square brackets. Each entry is the exact file name of an action included
+wrapped in square brackets. As in the agent's parser, space- or newline-separated entries
+may come before the first comma but not after it: `a.sh b.sh,c.sh` parses, while
+`a.sh,b.sh c.sh` is rejected. Each entry is the exact file name of an action included
 with `--include`, for example `local_action_rm_ssh.sh`. For compatibility with older
 Python actions, the tenant also accepts an entry without the `.py` extension (such as
 `local_action_a` for `local_action_a.py`); the agent resolves it only when built with
