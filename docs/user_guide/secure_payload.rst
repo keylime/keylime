@@ -117,11 +117,15 @@ malicious things.  So, revocation actions are for other well-behaving Agents in
 the system to take action against the revoked Agent.  For example, by revoking
 its certificate as described above or firewalling it from the network, etc.
 
-There are some conventions to specifying revocation actions. As described above,
-their names must start with `local_action` to be executed. They also must be
-listed (without `.py` extensions) in a comma separated list in a file called
-`action_list` in the zip file.  For example to run `local_action_a.py` and
-`local_action_b.py` the `action_list` file should contain `local_action_a,local_action_b`.
+The `action_list` file in the zip file names the revocation actions delivered in
+the payload. Entries are separated by commas, spaces or newlines, and the list may be
+wrapped in square brackets. Each entry is the exact file name of an action included
+with `--include`, for example `local_action_rm_ssh.sh`. For compatibility with older
+Python actions, the tenant also accepts an entry without the `.py` extension (such as
+`local_action_a` for `local_action_a.py`); the agent resolves it only when built with
+the deprecated `legacy-python-actions` feature. Actions pre-installed on the agent belong in the
+agent's `revocation_actions` setting, not in `action_list`. The tenant rejects a payload
+whose `action_list` cannot be parsed or names an action that is not in the payload.
 
 So far we've described all the details of this in fine detail, but much of this
 automation will happen by default.
