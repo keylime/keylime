@@ -125,7 +125,9 @@ may come before the first comma but not after it: `a.sh b.sh,c.sh` parses, while
 with `--include`, for example `local_action_rm_ssh.sh`. For compatibility with older
 Python actions, the tenant also accepts an entry without the `.py` extension (such as
 `local_action_a` for `local_action_a.py`); the agent resolves it only when built with
-the deprecated `legacy-python-actions` feature. Actions pre-installed on the agent belong in the
+the deprecated `legacy-python-actions` feature. Like the agent, the tenant builds that name
+by replacing the entry's last extension with `.py`, so `x.sh` is also accepted when only
+`x.py` is in the payload. Actions pre-installed on the agent belong in the
 agent's `revocation_actions` setting, not in `action_list`. The tenant rejects a payload
 whose `action_list` cannot be parsed or names an action that is not in the payload.
 
