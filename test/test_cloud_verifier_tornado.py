@@ -9,11 +9,12 @@ Tests cover:
 
 # pylint: disable=protected-access
 
+import asyncio
 import base64
 import json
 import unittest
 from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
 
@@ -671,8 +672,6 @@ class TestProcessAgentFailureCounter(unittest.IsolatedAsyncioTestCase):
 
     async def test_invoke_get_quote_failure_paths_increment_via_process_agent(self):
         """invoke_get_quote -> process_agent increments total_attestation_failures on HTTP error and bad quote."""
-        import asyncio  # pylint: disable=import-outside-toplevel
-
         from keylime.common import states  # pylint: disable=import-outside-toplevel
         from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
 
@@ -687,8 +686,6 @@ class TestProcessAgentFailureCounter(unittest.IsolatedAsyncioTestCase):
             b64_encrypted_V="",
             v=None,
         )
-
-        from unittest.mock import AsyncMock  # pylint: disable=import-outside-toplevel
 
         # 1. HTTP 503 -> FAILED -> process_agent increments to 1
         bad_http_resp = MagicMock(status_code=503, body=b"")
@@ -891,6 +888,105 @@ class TestProcessAgentFailureCounter(unittest.IsolatedAsyncioTestCase):
             await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, poller_failure)
 
         self.assertEqual(self._get_db_agent()["total_attestation_failures"], 2)
+
+    async def test_key_delivery_failure_retry_keeps_classification(self):
+        """A persistence retry of a key-delivery failure does not count it as an attestation failure."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(operational_state=states.PROVIDE_V)
+        key_delivery_failure = Failure(Component.INTERNAL, ["verifier"])
+        key_delivery_failure.add_event("provide_v_failed", "HTTP 403 from agent", False)
+
+        call_count = 0
+
+        @contextmanager
+        def flaky_session_context():
+            nonlocal call_count
+            call_count += 1
+            # 1st call: initial read; 2nd call: failure-state write fails once.
+            # process_agent mutates agent["operational_state"] to FAILED before that
+            # write, so the retry must reuse the original (key-delivery) classification.
+            if call_count == 2:
+                raise RuntimeError("transient DB error")
+            with self.session_manager.session_context(self.engine) as session:
+                yield session
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", flaky_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.FAILED, key_delivery_failure)
+
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.FAILED)
+        self.assertEqual(db_state["total_attestation_failures"], 0)
+
+    async def test_update_agent_api_version_does_not_overwrite_counter(self):
+        """Version negotiation writes only the negotiated version, never a stale counter."""
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        # Counter persisted by another writer while the in-memory copy still says 0
+        with self.session_manager.session_context(self.engine) as session:
+            session.query(VerfierMain).filter_by(agent_id=self.agent_id).update({"total_attestation_failures": 1})
+
+        agent = self._make_agent_dict(supported_version="1.0", ssl_context=None, total_attestation_failures=0)
+        response = MagicMock(status_code=200, body=json.dumps({"results": {"supported_versions": ["2.0"]}}).encode())
+
+        versions = {"1.0": (1, 0), "2.0": (2, 0)}
+        with (
+            patch("keylime.cloud_verifier_tornado.tornado_requests.request", new=AsyncMock(return_value=response)),
+            patch("keylime.cloud_verifier_tornado.keylime_api_version.negotiate_version", return_value="2.0"),
+            patch("keylime.cloud_verifier_tornado.keylime_api_version.validate_version", return_value=True),
+            patch("keylime.cloud_verifier_tornado.str_to_version", side_effect=versions.get),
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+        ):
+            updated = await cloud_verifier_tornado.update_agent_api_version(agent)
+
+        self.assertIsNotNone(updated)
+        assert updated is not None  # narrows the type for pyright
+        self.assertEqual(updated["supported_version"], "2.0")
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+
+    async def test_recoverable_failure_write_error_retries_before_polling(self):
+        """A failed counter write is retried before the poller requests another quote."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(operational_state=states.GET_QUOTE)
+        recoverable_failure = Failure(Component.IMA)
+        recoverable_failure.add_event("recoverable_err", "transient failure", True)
+        recoverable_failure.highest_severity = MagicMock(severity=1)
+
+        call_count = 0
+
+        @contextmanager
+        def flaky_session_context():
+            nonlocal call_count
+            call_count += 1
+            # 1st call: initial read; 2nd call: counter write fails once
+            if call_count == 2:
+                raise SQLAlchemyError("transient DB error")
+            with self.session_manager.session_context(self.engine) as session:
+                yield session
+
+        quote = AsyncMock()
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", flaky_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error", new=AsyncMock()),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.invoke_get_quote", new=quote),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, recoverable_failure)
+            # The failed write must be retried before the poller moves on
+            self.assertEqual(self._get_db_agent()["total_attestation_failures"], 0)
+            self.assertEqual(quote.await_count, 0)
+
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+        self.assertEqual(quote.await_count, 1)
 
 
 if __name__ == "__main__":

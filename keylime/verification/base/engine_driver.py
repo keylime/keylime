@@ -3,12 +3,26 @@
 import re
 from typing import TYPE_CHECKING, Any, overload
 
+from sqlalchemy import func as sa_func
+
+from keylime.db.verifier_db import VerfierMain
 from keylime.models.base import db_manager
 from keylime.verification.base.verification_engine import VerificationEngine
 from keylime.verification.base.verification_engine_meta import VerificationEngineMeta
 
 if TYPE_CHECKING:
     from keylime.models.verifier import Attestation
+
+
+def increment_total_attestation_failures(session: Any, agent_id: str) -> None:
+    """Increment the stored failure counter atomically.
+
+    The value is evaluated against the stored column, never against a value read
+    earlier, so a concurrent increment (e.g. by the legacy poller) is preserved.
+    """
+    session.query(VerfierMain).filter_by(agent_id=agent_id).update(
+        {"total_attestation_failures": sa_func.coalesce(VerfierMain.total_attestation_failures, 0) + 1}
+    )
 
 
 class EngineDriver:
@@ -164,6 +178,9 @@ class EngineDriver:
 
             for item in self.attestation.evidence:  # type: ignore[attr-defined]
                 item.commit_changes(session)  # type: ignore[no-untyped-call]
+
+            if self.attestation.evaluation == "fail":
+                increment_total_attestation_failures(session, self.attestation.agent.agent_id)
 
             # If the previous attestation passed verification and is not the first authenticated attestation
             # received after boot, then delete...

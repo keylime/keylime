@@ -2254,6 +2254,9 @@ async def update_agent_api_version(
                 for key in exclude_db:
                     if key in agent_db:
                         del agent_db[key]
+                # The counter is maintained with atomic SQL updates elsewhere; never
+                # write back the possibly stale value read with the rest of the row.
+                agent_db.pop("total_attestation_failures", None)
 
                 rows = (
                     session.query(VerfierMain)
@@ -2641,10 +2644,20 @@ async def process_agent(agent: Dict[str, Any], new_operational_state: int, failu
         # storing the agent data in the DB
         timeout = agent.get("request_timeout", DEFAULT_TIMEOUT)
 
-        is_attestation_failure = new_operational_state == states.INVALID_QUOTE or (
-            new_operational_state == states.FAILED
-            and main_agent_operational_state not in (states.PROVIDE_V, states.PROVIDE_V_RETRY)
-        )
+        # Classify the outcome once per Failure object. A persistence retry re-enters
+        # process_agent after agent["operational_state"] has already been mutated, so
+        # recomputing would reclassify a key-delivery failure (PROVIDE_V*) as an
+        # attestation failure. Reuse the classification recorded for this outcome.
+        classification = getattr(failure, "_attestation_failure_classification", None)
+        if classification is not None and classification[0] == new_operational_state:
+            is_attestation_failure = classification[1]
+        else:
+            is_attestation_failure = new_operational_state == states.INVALID_QUOTE or (
+                new_operational_state == states.FAILED
+                and main_agent_operational_state not in (states.PROVIDE_V, states.PROVIDE_V_RETRY)
+            )
+            if failure is not None:
+                setattr(failure, "_attestation_failure_classification", (new_operational_state, is_attestation_failure))
 
         # total_attestation_failures is also written by TPMEngine._process_results
         # via the attestation API, so the poller must never write back the copy it
@@ -2741,6 +2754,12 @@ async def process_agent(agent: Dict[str, Any], new_operational_state: int, failu
                 counter_incremented = True
         except SQLAlchemyError as e:
             logger.error("SQLAlchemy Error for agent ID %s: %s", agent["agent_id"], e)
+            if count_failure and not counter_incremented:
+                # The increment was part of this write: keep the failure pending and
+                # retry persisting it rather than advancing the poller, which would
+                # silently drop the failed attestation from the counter.
+                asyncio.ensure_future(process_agent(agent, new_operational_state, failure))
+                return
 
         # Load agent's IMA policy
         if stored_agent:
