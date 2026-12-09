@@ -17,6 +17,7 @@ import tornado.ioloop
 import tornado.netutil
 import tornado.process
 import tornado.web
+from sqlalchemy import func as sa_func
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
@@ -288,6 +289,7 @@ def _from_db_obj(agent_db_obj: VerfierMain) -> Dict[str, Any]:
         "mtls_cert",
         "ak_tpm",
         "attestation_count",
+        "total_attestation_failures",
         "last_received_quote",
         "last_successful_attestation",
         "tpm_clockinfo",
@@ -943,6 +945,7 @@ class AgentsHandler(BaseHandler):
                             "verifier", "uuid", fallback=cloud_verifier_common.DEFAULT_VERIFIER_ID
                         ),
                         "attestation_count": 0,
+                        "total_attestation_failures": 0,
                         "last_received_quote": 0,
                         "last_successful_attestation": 0,
                         "accept_attestations": True,
@@ -1922,10 +1925,10 @@ class VerifyEvidenceHandler(BaseHandler):
 
         try:
             if evidence_type == "tpm":
-                (claims, attestation_failure) = self._tpm_verify(data)
+                claims, attestation_failure = self._tpm_verify(data)
                 attestation_response["claims"] = claims
             elif evidence_type == "tee":
-                (claims, attestation_failure) = self._tee_verify(data)
+                claims, attestation_failure = self._tee_verify(data)
                 attestation_response["claims"] = claims
             else:
                 web_util.echo_json_response(self.req_handler, 400, "invalid evidence type")
@@ -2143,7 +2146,7 @@ class VerifyEvidenceHandler(BaseHandler):
             return (claims, failure)
 
         try:
-            (claims, failure) = snp.verify_attestation(report, nonce, x_b64, y_b64)
+            claims, failure = snp.verify_attestation(report, nonce, x_b64, y_b64)
 
             return (claims, failure)
         except Exception as e:
@@ -2251,6 +2254,9 @@ async def update_agent_api_version(
                 for key in exclude_db:
                     if key in agent_db:
                         del agent_db[key]
+                # The counter is maintained with atomic SQL updates elsewhere; never
+                # write back the possibly stale value read with the rest of the row.
+                agent_db.pop("total_attestation_failures", None)
 
                 rows = (
                     session.query(VerfierMain)
@@ -2567,9 +2573,14 @@ async def notify_error(
                     logger.error("Timeout during notifying error to agents: %s", e)
 
 
-async def process_agent(
-    agent: Dict[str, Any], new_operational_state: int, failure: Failure = Failure(Component.INTERNAL, ["verifier"])
-) -> None:
+async def process_agent(agent: Dict[str, Any], new_operational_state: int, failure: Optional[Failure] = None) -> None:
+    # A fresh Failure per invocation: retry-exhaustion paths add events to it and
+    # forward it into FAILED, so a shared default would leak dedup state between
+    # agents. Explicitly supplied Failures are preserved so persistence retries
+    # of the same failure outcome stay deduplicated.
+    if failure is None:
+        failure = Failure(Component.INTERNAL, ["verifier"])
+
     # During shutdown, allow terminal-state transitions (FAILED, INVALID_QUOTE)
     # through so that final DB writes and revocation notifications complete.
     # Only skip non-terminal transitions that would schedule new polls/retries.
@@ -2633,6 +2644,30 @@ async def process_agent(
         # storing the agent data in the DB
         timeout = agent.get("request_timeout", DEFAULT_TIMEOUT)
 
+        # Classify the outcome once per Failure object. A persistence retry re-enters
+        # process_agent after agent["operational_state"] has already been mutated, so
+        # recomputing would reclassify a key-delivery failure (PROVIDE_V*) as an
+        # attestation failure. Reuse the classification recorded for this outcome.
+        classification = getattr(failure, "_attestation_failure_classification", None)
+        if classification is not None and classification[0] == new_operational_state:
+            is_attestation_failure = classification[1]
+        else:
+            is_attestation_failure = new_operational_state == states.INVALID_QUOTE or (
+                new_operational_state == states.FAILED
+                and main_agent_operational_state not in (states.PROVIDE_V, states.PROVIDE_V_RETRY)
+            )
+            if failure is not None:
+                setattr(failure, "_attestation_failure_classification", (new_operational_state, is_attestation_failure))
+
+        # total_attestation_failures is also written by TPMEngine._process_results
+        # via the attestation API, so the poller must never write back the copy it
+        # read. Ordinary transitions leave the column untouched, while a failed
+        # attestation increments it atomically in the same write that stores the
+        # failure state. A persistence retry reuses the same Failure object, so
+        # the increment is applied at most once per failure outcome.
+        count_failure = is_attestation_failure and not getattr(failure, "_total_failures_persisted", False)
+        counter_incremented = False
+
         # If failed during processing, log regardless and drop it on the floor
         # The administration application (tenant) can GET the status and act accordingly (delete/retry/etc).
         if new_operational_state in (states.FAILED, states.INVALID_QUOTE):
@@ -2658,12 +2693,18 @@ async def process_agent(
                         for key in exclude_db:
                             if key in agent:
                                 del agent[key]
+                        update_values = dict(agent)
+                        update_values.pop("total_attestation_failures", None)
+                        if count_failure:
+                            update_values["total_attestation_failures"] = (
+                                sa_func.coalesce(VerfierMain.total_attestation_failures, 0) + 1
+                            )
                         rows = (
                             session.query(VerfierMain)
                             .filter_by(agent_id=agent["agent_id"])
                             .filter(VerfierMain.operational_state != states.TERMINATED)  # pyright: ignore
                             .filter(VerfierMain.operational_state != states.TENANT_FAILED)  # pyright: ignore
-                            .update(agent)  # type: ignore[arg-type]
+                            .update(update_values, synchronize_session=False)  # type: ignore[arg-type]
                         )
                         # session.commit() is automatically called by context manager
 
@@ -2671,12 +2712,22 @@ async def process_agent(
                         _complete_deletion_if_terminated(agent["agent_id"])
                         return
 
+                    if count_failure:
+                        setattr(failure, "_total_failures_persisted", True)
+                        counter_incremented = True
+
         # propagate all state, but remove none DB keys first (using exclude_db)
         try:
             agent_db = dict(agent)
             for key in exclude_db:
                 if key in agent_db:
                     del agent_db[key]
+            # The counter is written at most once per process_agent invocation,
+            # either by the third operation above or by this one for recoverable
+            # failures. Never write back the stale value read at the start.
+            agent_db.pop("total_attestation_failures", None)
+            if count_failure and not counter_incremented:
+                agent_db["total_attestation_failures"] = sa_func.coalesce(VerfierMain.total_attestation_failures, 0) + 1
 
             # Fourth database operation - update agent state.
             # The TERMINATED/TENANT_FAILED filters prevent a TOCTOU race:
@@ -2690,15 +2741,25 @@ async def process_agent(
                     .filter_by(agent_id=agent_db["agent_id"])
                     .filter(VerfierMain.operational_state != states.TERMINATED)  # pyright: ignore
                     .filter(VerfierMain.operational_state != states.TENANT_FAILED)  # pyright: ignore
-                    .update(agent_db)  # pyright: ignore
+                    .update(agent_db, synchronize_session=False)  # pyright: ignore
                 )
                 # session.commit() is automatically called by context manager
 
             if rows == 0:
                 _complete_deletion_if_terminated(agent["agent_id"])
                 return
+
+            if count_failure and not counter_incremented:
+                setattr(failure, "_total_failures_persisted", True)
+                counter_incremented = True
         except SQLAlchemyError as e:
             logger.error("SQLAlchemy Error for agent ID %s: %s", agent["agent_id"], e)
+            if count_failure and not counter_incremented:
+                # The increment was part of this write: keep the failure pending and
+                # retry persisting it rather than advancing the poller, which would
+                # silently drop the failed attestation from the counter.
+                asyncio.ensure_future(process_agent(agent, new_operational_state, failure))
+                return
 
         # Load agent's IMA policy
         if stored_agent:

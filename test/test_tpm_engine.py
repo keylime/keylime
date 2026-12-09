@@ -6,9 +6,15 @@ Unit tests for keylime.verification.tpm_engine module
 # Testing requires access to protected methods and dynamic test attributes
 
 import unittest
+from contextlib import contextmanager
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from keylime.db.verifier_db import VerfierMain
 from keylime.failure import Component, Failure
+from keylime.verification.base.engine_driver import EngineDriver, increment_total_attestation_failures
 from keylime.verification.tpm_engine import TPMEngine
 
 
@@ -34,6 +40,8 @@ class TestTPMEngineProcessResults(unittest.TestCase):
         self.mock_agent = MagicMock()
         self.mock_agent.agent_id = "test-agent-123"
         self.mock_agent.attestation_count = 0
+        self.mock_agent.consecutive_attestation_failures = 0
+        self.mock_agent.total_attestation_failures = 0
         self.mock_agent.accept_attestations = True
         self.mock_agent.ima_policy = None
         self.mock_agent.mb_policy = None
@@ -520,6 +528,177 @@ class TestTPMEngineFreshPolicy(unittest.TestCase):
         # Verify the fresh agent was returned
         self.assertEqual(agent.attestation_count, 5)
         self.assertIs(agent, fresh_agent)
+
+    @patch("keylime.verification.tpm_engine.config.get")
+    @patch("keylime.verification.tpm_engine.agent_util.is_push_mode_agent")
+    @patch("keylime.verification.tpm_engine.push_agent_monitor.schedule_agent_timeout")
+    @patch("keylime.verification.tpm_engine.config.getboolean")
+    def test_total_attestation_failures_not_incremented_in_memory(
+        self, mock_getboolean, _mock_schedule_timeout, mock_is_push_mode, mock_config_get
+    ):
+        """The total counter is persisted with an atomic SQL update, not via the in-memory model value."""
+        mock_config_get.return_value = "push"
+        mock_getboolean.return_value = True
+        mock_is_push_mode.return_value = True
+
+        self.mock_agent.accept_attestations = True
+        self.mock_agent.consecutive_attestation_failures = None
+        self.mock_agent.total_attestation_failures = None
+
+        failure = Failure(Component.QUOTE_VALIDATION)
+        failure.add_event("test_failure", "Test failure", True)
+
+        with patch.object(self.engine, "_select_ima_log_item", return_value=None):
+            with patch.object(self.engine, "_determine_failure_reason"):
+                with patch.object(type(self.engine), "attest_state", new_callable=PropertyMock, return_value=None):
+                    with patch.object(
+                        type(self.engine), "failure_reason", new_callable=PropertyMock, return_value=None
+                    ):
+                        self.engine._process_results(failure)
+                        self.engine._process_results(failure)
+
+        self.assertEqual(self.mock_agent.consecutive_attestation_failures, 2)
+        # The engine must not mutate the in-memory counter: committing a value read
+        # earlier could discard an increment persisted concurrently by the poller.
+        self.assertIsNone(self.mock_agent.total_attestation_failures)
+
+        with patch.object(self.engine, "_extend_auth_token"):
+            with patch.object(self.engine, "_select_ima_log_item", return_value=None):
+                with patch.object(self.engine, "_determine_failure_reason"):
+                    with patch.object(type(self.engine), "attest_state", new_callable=PropertyMock, return_value=None):
+                        with patch.object(
+                            type(self.engine), "failure_reason", new_callable=PropertyMock, return_value=None
+                        ):
+                            self.engine._process_results(None)
+
+        self.assertEqual(self.mock_agent.consecutive_attestation_failures, 0)
+        self.assertIsNone(self.mock_agent.total_attestation_failures)
+
+
+class TestAtomicTotalAttestationFailureIncrement(unittest.TestCase):
+    """The engine increments total_attestation_failures against the stored column."""
+
+    def setUp(self):
+        self.engine = create_engine("sqlite://")
+        VerfierMain.metadata.create_all(self.engine, checkfirst=True)
+        self.sessionmaker = sessionmaker(bind=self.engine)
+        self.agent_id = "engine-test-agent"
+        self.VerfierMain = VerfierMain
+
+        with self.sessionmaker() as session:
+            session.add(
+                self.VerfierMain(
+                    agent_id=self.agent_id,
+                    ip="127.0.0.1",
+                    port=9002,
+                    operational_state=1,
+                    attestation_count=0,
+                    consecutive_attestation_failures=None,
+                    total_attestation_failures=None,
+                    accept_attestations=True,
+                )
+            )
+            session.commit()
+
+    def _stored_counter(self):
+        with self.sessionmaker() as session:
+            return session.query(self.VerfierMain).filter_by(agent_id=self.agent_id).one().total_attestation_failures
+
+    def test_increment_initializes_null_counter(self):
+        """A NULL counter is treated as zero and incremented to 1."""
+        with self.sessionmaker() as session:
+            increment_total_attestation_failures(session, self.agent_id)
+            session.commit()
+
+        self.assertEqual(self._stored_counter(), 1)
+
+    def test_increment_preserves_concurrent_poller_increment(self):
+        """Engine writes on top of a value the poller persisted, losing no increment."""
+        # Simulate the poller persisting an increment concurrently
+        with self.sessionmaker() as session:
+            session.execute(
+                text("UPDATE verifiermain SET total_attestation_failures = 1 WHERE agent_id = :agent_id"),
+                {"agent_id": self.agent_id},
+            )
+            session.commit()
+
+        with self.sessionmaker() as session:
+            increment_total_attestation_failures(session, self.agent_id)
+            session.commit()
+
+        self.assertEqual(self._stored_counter(), 2)
+
+
+class TestCommitVerificationResultsCounter(unittest.TestCase):
+    """EngineDriver persists the failed-attestation counter atomically with the results."""
+
+    def setUp(self):
+        self.engine = create_engine("sqlite://")
+        VerfierMain.metadata.create_all(self.engine, checkfirst=True)
+        self.sessionmaker = sessionmaker(bind=self.engine)
+        self.agent_id = "commit-test-agent"
+        self.VerfierMain = VerfierMain
+
+        with self.sessionmaker() as session:
+            session.add(
+                VerfierMain(
+                    agent_id=self.agent_id,
+                    ip="127.0.0.1",
+                    port=9002,
+                    operational_state=1,
+                    attestation_count=0,
+                    consecutive_attestation_failures=None,
+                    total_attestation_failures=0,
+                    accept_attestations=True,
+                )
+            )
+            session.commit()
+
+    def _stored_counter(self):
+        with self.sessionmaker() as session:
+            return session.query(self.VerfierMain).filter_by(agent_id=self.agent_id).one().total_attestation_failures
+
+    def _commit(self, evaluation):
+        attestation = MagicMock()
+        attestation.evaluation = evaluation
+        attestation.evidence = []
+        attestation.previous_attestation = None
+        attestation.agent.agent_id = self.agent_id
+
+        @contextmanager
+        def fake_session_for(*_records):
+            session = self.sessionmaker()
+            try:
+                yield session
+                session.commit()
+            finally:
+                session.close()
+
+        with patch("keylime.verification.base.engine_driver.db_manager.session_context_for", fake_session_for):
+            EngineDriver(attestation)._commit_verification_results()
+
+    def test_failed_attestation_increments_counter(self):
+        self._commit("fail")
+
+        self.assertEqual(self._stored_counter(), 1)
+
+    def test_passed_attestation_does_not_increment_counter(self):
+        self._commit("pass")
+
+        self.assertEqual(self._stored_counter(), 0)
+
+    def test_engine_commit_preserves_concurrent_poller_increment(self):
+        """An engine commit after a poller increment must not overwrite it."""
+        with self.sessionmaker() as session:
+            session.execute(
+                text("UPDATE verifiermain SET total_attestation_failures = 1 WHERE agent_id = :agent_id"),
+                {"agent_id": self.agent_id},
+            )
+            session.commit()
+
+        self._commit("fail")
+
+        self.assertEqual(self._stored_counter(), 2)
 
 
 if __name__ == "__main__":
