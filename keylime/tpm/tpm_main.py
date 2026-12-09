@@ -778,13 +778,6 @@ class Tpm:
         return None, current_clockinfo
 
     @staticmethod
-    def get_pcrs_from_quote(quote, compressed):  # type: ignore[no-untyped-def]
-        _, sigblob, pcrblob = Tpm._get_quote_parameters(quote, compressed)
-        _, hash_alg, _ = struct.unpack_from(">HHH", sigblob, 0)
-        _, pcrs_dict = getattr(tpm_util, "__get_and_hash_pcrs")(pcrblob, hash_alg)
-        return pcrs_dict
-
-    @staticmethod
     def sim_extend(hashval_1: str, hash_alg: Hash) -> str:
         """Compute expected value  H(0|H(data))"""
         hdata = hash_alg.hash(hashval_1.encode("utf-8"))

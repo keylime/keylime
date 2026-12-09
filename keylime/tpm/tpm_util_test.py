@@ -78,6 +78,12 @@ class TestTpmUtil(unittest.TestCase):
         with self.assertRaises(Exception):
             checkquote(aikblob, nonce, sigblob, quoteblob, bytes(bad_pcrblob), "sha256")
 
+        # relabel PCR 16 as PCR 0 in the unsigned pcrblob (CVE-2026-137397)
+        bad_pcrblob = bytearray(pcrblob)
+        bad_pcrblob[7:10] = b"\x01\x00\x00"
+        with self.assertRaisesRegex(Exception, "differs from the signed PCR selection"):
+            checkquote(aikblob, nonce, sigblob, quoteblob, bytes(bad_pcrblob), "sha256")
+
         with self.assertRaises(ValueError):
             checkquote(aikblob, nonce, sigblob, quoteblob, pcrblob, "sha1")
 
