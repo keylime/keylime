@@ -685,6 +685,13 @@ class Tpm:
         if mb_measurement_list and not isinstance(mb_measurement_list, str):
             mb_measurement_list = base64.b64encode(mb_measurement_list).decode("utf-8")
 
+        # Also reject AKs stored before the registrar validated them
+        try:
+            tpm2_objects.check_ak_attributes(base64.b64decode(aikTpmFromRegistrar))
+        except Exception as e:
+            failure.add_event("invalid_ak", {"message": "Invalid attestation key", "error": str(e)}, False)
+            return failure
+
         # First and foremost, the quote needs to be validated
         pcrs_dict, err = Tpm._tpm2_checkquote(aikTpmFromRegistrar, quote, nonce, str(hash_alg), compressed)
         if err:
