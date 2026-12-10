@@ -123,7 +123,7 @@ class TestInitAddChecksActionList(unittest.TestCase):
             t = Tenant.__new__(Tenant)
             t.agent_uuid = "agent"
             t.registrar_ip = "127.0.0.1"
-            t.registrar_port = 8890
+            t.registrar_port = "8890"
             t.tls_context = None
             t.verifier_id = None
             args = {
