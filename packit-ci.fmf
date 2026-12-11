@@ -124,8 +124,8 @@ adjust:
 
   adjust+:
    # discover step adjustments
-   # disable code coverage measurement everywhere except F43
-   - when: distro != fedora-43
+   # disable code coverage measurement everywhere except F44
+   - when: distro != fedora-44
      discover+:
        test-:
         - /setup/enable_keylime_coverage
