@@ -62,6 +62,25 @@ Essentials:
 - **max_upload_size**: Upload size limit (bytes)
 - **request_timeout**: Agent request timeout (seconds)
 - **shutdown_drain_timeout**: Max time (seconds) to wait for in-flight operations during shutdown
+- **jwt_signing_key**: PEM private key used to sign the JWT attestation results of the
+  evidence verification API's planned signed response (the API does not return signed results
+  yet: configuring a key and an issuer alone does not enable them). Empty auto-generates a key
+  under ``$KEYLIME_DIR/signing/jwt_signing_key.pem`` (ES256 by default), reused across restarts while it stays
+  compatible with ``jwt_signing_algorithm`` (changing the algorithm regenerates it);
+  the file must be a regular file with mode 0600, owned by the user the verifier runs as (set
+  ownership before restarting the verifier)
+- **jwt_signing_key_password**: Password to decrypt ``jwt_signing_key``, if the key file is
+  encrypted (only applies to operator-provided keys; auto-generated keys are unencrypted).
+  Prefer the ``KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD`` environment variable, which keeps the
+  value verbatim: the configuration file representation cannot preserve passwords with leading
+  or trailing spaces, or surrounded by double quotes
+- **jwt_signing_algorithm**: JWT signing algorithm (default: ``ES256``). ``none`` and the
+  symmetric HS256/HS384/HS512 family are always rejected; algorithm names are case-sensitive
+- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results. While empty,
+  the verifier does not issue signed tokens; deriving it from the verifier TLS certificate
+  Subject Alternative Name is planned
+- **jwt_expiration_seconds**: Lifetime of signed attestation results in seconds (default:
+  ``300``)
 - **measured_boot_policy_name**, **measured_boot_imports**, **measured_boot_evaluate**: measured boot policy settings
 - **severity_labels**, **severity_policy**: revocation severity config
 - **ignore_tomtou_errors**: handle ToMToU IMA entries (bool)
