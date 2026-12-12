@@ -417,7 +417,8 @@ class TPMEngine(VerificationEngine):
         elif self.attestation.system_info.boot_time > prev_att.system_info.boot_time:
             starting_offset = 0
         elif self.attestation.system_info.boot_time == prev_att.system_info.boot_time:
-            starting_offset = self.previous_passed_ima_log.next_starting_offset
+            prev_ima_log = self.previous_passed_ima_log
+            starting_offset = prev_ima_log.next_starting_offset if prev_ima_log else 0
         elif self.attestation.system_info.boot_time < prev_att.system_info.boot_time:
             msg = "must be equal to or greater than the boot time of last attestation"
             self.attestation.system_info._add_error("boot_time", msg)
@@ -952,12 +953,7 @@ class TPMEngine(VerificationEngine):
 
     @property
     def expects_ima_log(self) -> bool:
-        return bool(
-            self.agent.ima_policy
-            and self.agent.ima_policy.ima_policy
-            and self.agent.ima_policy.generator
-            and self.agent.ima_policy.generator > ima.RUNTIME_POLICY_GENERATOR.EmptyAllowList
-        )
+        return bool(self.agent.ima_policy) and ima.requires_ima(self.agent.ima_policy.ima_policy)
 
     @property
     def previous_authenticated_tpm_quote(self) -> Any:
@@ -977,7 +973,14 @@ class TPMEngine(VerificationEngine):
     @property
     def previous_passed_ima_log(self) -> Any:
         # pylint: disable=protected-access
-        return TPMEngine(self.previous_passed_attestation)._select_ima_log_item()  # type: ignore[arg-type]
+        prev_att = self.previous_passed_attestation
+        # It has no IMA log if the runtime policy did not require one at that time
+        if not prev_att:
+            return None
+        ima_logs = prev_att.evidence.view().filter(evidence_class="log", evidence_type="ima_log")  # type: ignore[attr-defined]
+        if not ima_logs.to_list():
+            return None
+        return TPMEngine(prev_att)._select_ima_log_item()
 
     @property
     def previous_ima_log(self) -> Any:
@@ -1061,18 +1064,17 @@ class TPMEngine(VerificationEngine):
             # Set starting offset of IMA log
             state.set_next_ima_ml_entry(ima_log_item.chosen_parameters.starting_offset)
 
-            # Retrieve IMA PCR value from previous attestation which passed verification
-            if self.previous_passed_attestation:
+            # Retrieve IMA PCR value and IMA log progress from previous attestation which passed verification. If it
+            # has no IMA log, verify the IMA log from the start
+            prev_ima_log = self.previous_passed_ima_log
+            if prev_ima_log:
                 state.set_ima_pcrs(self._attest_state_ima_pcrs(self.previous_passed_tpm_quote))
-            elif self.agent.pcr10:
+                certified_count = prev_ima_log.results.certified_entry_count
+                received_count = prev_ima_log.data.entry_count
+                state.quote_progress = (certified_count, received_count)
+            elif not self.previous_passed_attestation and self.agent.pcr10:
                 # The agent has a pcr10 value, so it recently changed from pull to push mode
                 state.set_ima_pcrs({10: self.agent.pcr10})
-
-            # Retrieve IMA log progress from previous attestation which passed verification
-            if self.previous_passed_attestation:
-                certified_count = self.previous_passed_ima_log.results.certified_entry_count
-                received_count = self.previous_passed_ima_log.data.entry_count
-                state.quote_progress = (certified_count, received_count)
 
             # NOTE: The IMA PCR and IMA log progress are set based on the last attestation which passed verification
             # rather than the last attestation which could be authenticated. This is because process_measurement_list()
