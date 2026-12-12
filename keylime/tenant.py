@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from typing import Any, Dict, List, Optional, Union, cast
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 import requests
 from cryptography.hazmat.primitives import serialization as crypto_serialization
@@ -34,6 +34,107 @@ logger = keylime_logging.init_logging("tenant")
 # special exception that suppresses stack traces when it happens
 class UserError(Exception):
     pass
+
+
+_LIST_SPACE = " \t\n\r"
+_LIST_SEPARATORS = _LIST_SPACE + ","
+
+
+def _parse_action_list(text: str) -> List[str]:
+    """Parse action_list like the Rust agent's list_parser.rs (list.pest).
+
+    Entries are separated by commas, spaces, tabs or newlines and may be wrapped
+    in "[...]". Quoted entries keep their quotes and empty quoted entries are
+    dropped. Raises ValueError where the agent fails to parse (e.g. "a,,b").
+    """
+    n = len(text)
+
+    def skip(i: int) -> int:
+        while i < n and text[i] in _LIST_SPACE:
+            i += 1
+        return i
+
+    def name(i: int, bracketed: bool) -> Optional[Tuple[int, Optional[str]]]:
+        if i < n and text[i] in "'\"":
+            close = text.find(text[i], i + 1)
+            if close != -1:
+                return close + 1, (text[i : close + 1] if close > i + 1 else None)
+        j = i
+        while j < n and text[j] not in _LIST_SEPARATORS and not (bracketed and text[j] == "]"):
+            j += 1
+        return (j, text[i:j]) if j > i else None
+
+    def body(i: int, bracketed: bool, out: List[str]) -> int:
+        # (name)* ~ ("," ~ name)* ~ ","?
+        r = name(i, bracketed)
+        while r is not None:
+            i, entry = r
+            if entry is not None:
+                out.append(entry)
+            r = name(skip(i), bracketed)
+        while True:
+            k = skip(i)
+            r = name(skip(k + 1), bracketed) if k < n and text[k] == "," else None
+            if r is None:
+                break
+            i, entry = r
+            if entry is not None:
+                out.append(entry)
+        k = skip(i)
+        return k + 1 if k < n and text[k] == "," else i
+
+    start = skip(0)
+    entries: List[str] = []
+    if start < n and text[start] == "[":
+        end = skip(body(skip(start + 1), True, entries))
+        if end < n and text[end] == "]":
+            # the agent does not fall back to the unbracketed form once "[...]" matched
+            if skip(end + 1) != n:
+                raise ValueError("unexpected content after ']'")
+            return entries
+        entries = []
+    if skip(body(start, False, entries)) != n:
+        raise ValueError("empty entry or unexpected separator")
+    return entries
+
+
+def _legacy_python_action(entry: str) -> str:
+    """Name the agent tries with the legacy-python-actions feature (Rust PathBuf::set_extension("py"))."""
+    dot = entry.rfind(".")
+    return (entry[:dot] if dot > 0 else entry) + ".py"
+
+
+def _validate_action_list(zf: zipfile.ZipFile) -> None:
+    """Raise UserError if the agent could not resolve an action_list entry inside the payload.
+
+    action_list names payload-delivered actions only. Pre-installed actions belong in the
+    agent's revocation_actions setting. An entry resolves to a payload file with the exact
+    name or, for the legacy Python actions, the same name with a .py extension.
+    """
+    names = set(zf.namelist())
+    if "action_list" not in names:
+        return
+    try:
+        raw = zf.read("action_list").decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise UserError("action_list is not valid UTF-8") from e
+    try:
+        entries = _parse_action_list(raw)
+    except ValueError as e:
+        raise UserError(f"action_list cannot be parsed by the agent: {e}") from e
+    if not entries:
+        logger.warning("action_list does not name any revocation action")
+        return
+
+    unsafe = sorted({e for e in entries if "/" in e or e in (".", "..")})
+    if unsafe:
+        raise UserError(f"action_list entries must be file names, not paths: {', '.join(unsafe)}")
+    missing = sorted({e for e in entries if e not in names and _legacy_python_action(e) not in names})
+    if missing:
+        raise UserError(
+            f"action_list names actions that are not in the payload: {', '.join(missing)}. "
+            "Add them to the --include directory."
+        )
 
 
 class Tenant:
@@ -637,6 +738,8 @@ class Tenant:
                             logger.warning(
                                 "Specified include directory %s does not exist. Skipping...", args["incl_dir"]
                             )
+
+                _validate_action_list(zf)
 
             cert_pkg = sf.getvalue()
 
