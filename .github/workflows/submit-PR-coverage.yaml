@@ -36,6 +36,20 @@ jobs:
         GITHUB_PR_SHA: ${{ github.event.check_run.head_sha }}
         MAX_DURATION: 7200
         SLEEP_DELAY: 120
+    # The codecov CLI sends the list of repository files (git ls-files of
+    # root_dir) with each upload and codecov drops report entries that are
+    # not on that list. The workspace holds the default branch checkout, so
+    # files added by the PR would be missing from coverage. Check out the PR
+    # head into a separate directory and use it only as the file list source
+    # via root_dir. This happens after download_packit_coverage.sh has run
+    # from the trusted checkout and nothing from pr-src is ever executed,
+    # which matters because PR commits typically come from forks.
+    - name: Checkout PR head for codecov file list
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.check_run.head_sha }}
+        path: pr-src
+        persist-credentials: false
     - name: List downloaded files
       run: ls coverage*
     - name: Fetch PR number for Commit
@@ -78,6 +92,7 @@ jobs:
         flags: unittests
         override_commit: ${{ github.event.check_run.head_sha }}
         override_pr: ${{ steps.get_pr.outputs.pr_number }}
+        root_dir: pr-src
     - name: Upload coverage.testsuite.xml report to Codecov with GitHub Action
       uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2
       env:
@@ -88,6 +103,7 @@ jobs:
         flags: testsuite
         override_commit: ${{ github.event.check_run.head_sha }}
         override_pr: ${{ steps.get_pr.outputs.pr_number }}
+        root_dir: pr-src
     - name: Upload coverage.packit.xml report to Codecov with GitHub Action
       uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2
       env:
@@ -98,3 +114,4 @@ jobs:
         flags: packit-e2e
         override_commit: ${{ github.event.check_run.head_sha }}
         override_pr: ${{ steps.get_pr.outputs.pr_number }}
+        root_dir: pr-src
