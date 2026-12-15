@@ -2,7 +2,9 @@ import base64
 import hmac
 import uuid
 from datetime import timedelta
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
 
 from keylime import config, keylime_logging
 from keylime.crypto import (
@@ -15,6 +17,7 @@ from keylime.crypto import (
 from keylime.db.verifier_db import VerfierMain
 from keylime.models.base import *
 from keylime.shared_data import get_shared_memory
+from keylime.tpm import tpm2_objects
 from keylime.tpm.errors import (
     HashAlgorithmMismatch,
     IncorrectSignature,
@@ -304,6 +307,37 @@ class AuthSession(PersistableModel):
             "response": response,
         }
 
+    @staticmethod
+    def _pop_algorithms_for_ak(agent: VerfierMain, default_hash: str, default_scheme: str) -> Tuple[str, str]:
+        """Select the hash algorithm and signing scheme expected in the agent's PoP.
+
+        The session is created before the agent is identified, so the defaults are RSA-specific. The expected
+        algorithms are taken from the agent's registered AK instead: the scheme follows the key type (ECDSA for ECC
+        keys) and is refined by the scheme and hash fixed in the AK template, if any. Anything that cannot be
+        determined or is not supported falls back to the defaults, so the verification still fails closed.
+        """
+        try:
+            ak_tpm = base64.b64decode(agent.ak_tpm)  # type: ignore[arg-type]
+            ak_pub = tpm2_objects.pubkey_from_tpm2b_public(ak_tpm)
+            template_scheme, template_hash = tpm2_objects.get_tpm2b_public_sign_scheme(ak_tpm)
+        except Exception as e:
+            logger.warning("Could not determine PoP algorithms for AK of agent %s: %s", agent.agent_id, e)
+            return default_hash, default_scheme
+
+        scheme = "ecdsa" if isinstance(ak_pub, EllipticCurvePublicKey) else default_scheme
+        hash_alg = default_hash
+
+        for sign_alg, tpm_alg in Tpm.SIGN_ALG_TO_TPM.items():
+            if tpm_alg == template_scheme and sign_alg.key_algorithm == ("ecc" if scheme == "ecdsa" else "rsa"):
+                scheme = sign_alg.value
+                break
+        for hash_enum, tpm_alg in Tpm.HASH_ALG_TO_TPM.items():
+            if tpm_alg == template_hash and hash_enum.value in ("sha256", "sha384", "sha512"):
+                hash_alg = hash_enum.value
+                break
+
+        return hash_alg, scheme
+
     @classmethod
     def create_from_memory(
         cls, session_data: Dict[str, Any], agent: VerfierMain, pop_request: Dict[str, Any]
@@ -326,8 +360,9 @@ class AuthSession(PersistableModel):
         session.nonce = session_data["nonce"]
         session.nonce_created_at = session_data["nonce_created_at"]
         session.nonce_expires_at = session_data["nonce_expires_at"]
-        session.hash_algorithm = session_data["hash_algorithm"]
-        session.signing_scheme = session_data["signing_scheme"]
+        session.hash_algorithm, session.signing_scheme = cls._pop_algorithms_for_ak(
+            agent, session_data["hash_algorithm"], session_data["signing_scheme"]
+        )
         session.active = False
 
         # Verify the proof of possession
