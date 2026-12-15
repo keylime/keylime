@@ -1015,6 +1015,25 @@ class JwtSigner:
         kid = self._key.get("kid")
         return str(kid) if kid is not None else None
 
+    def public_jwk(self) -> Dict[str, Any]:
+        """Return the signer's public key as a fully-formed JWK dict.
+
+        The dict carries the RFC 7638 thumbprint as ``kid``, ``use: "sig"``,
+        and the configured algorithm as ``alg`` — everything a JWKS entry
+        needs. Private parameters are excluded by construction: the key is
+        first reduced to its public parameters via ``.public()``, and
+        ``export_public`` on the result is defense-in-depth (``export``
+        would carry no private parameters either once the key is already
+        public). Keeping the export here, next to the denylist and key-type
+        checks that guard this key, means no consumer can accidentally
+        leak private material by reaching into the signer's internals.
+        """
+        jwk = self._key.public()
+        jwk["use"] = "sig"
+        jwk["alg"] = self._algorithm
+        exported: Dict[str, Any] = jwk.export_public(as_dict=True)
+        return exported
+
     def sign(self, claims: Dict[str, Any]) -> str:
         """Produce a compact JWT carrying ``claims`` plus the standard claims."""
         if not self._issuer:
