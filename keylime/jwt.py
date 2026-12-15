@@ -1300,6 +1300,41 @@ class JwtSigner:
         kid = self._key.get("kid")
         return str(kid) if kid is not None else None
 
+    def public_jwk(self) -> Dict[str, Any]:
+        """Return the signer's public key as a fully-formed JWK dict.
+
+        The dict carries the RFC 7638 thumbprint as ``kid``, ``use: "sig"``,
+        and the configured algorithm as ``alg`` -- everything a JWKS entry
+        needs. Private parameters are excluded by construction: the key is
+        first reduced to its public parameters via ``.public()``, and
+        ``export_public`` on the result is defense-in-depth (``export``
+        would carry no private parameters either once the key is already
+        public). Keeping the export here, next to the denylist and key-type
+        checks that guard this key, means no consumer can accidentally
+        leak private material by reaching into the signer's internals.
+        """
+        try:
+            jwk = self._key.public()
+            jwk["use"] = "sig"
+            jwk["alg"] = self._algorithm
+            exported: Dict[str, Any] = jwk.export_public(as_dict=True)
+            # RFC 7517 says key_ops and use SHOULD NOT appear together,
+            # and strict importers reject a JWK carrying both. The design
+            # pins use: "sig"; key_ops is a per-operation hint carried
+            # over from the operator's key, so it is dropped from the
+            # served form.
+            exported.pop("key_ops", None)
+        except JWException as e:
+            # Same convention as the sibling methods: a jwcrypto failure
+            # surfaces as the domain error naming the key, not a raw
+            # library traceback. Unreachable while the constructor's
+            # asymmetric checks and probe-sign stand, but the wrap costs
+            # nothing and outlives them.
+            raise JwtSigningError(
+                f"cannot export the public signing key (kid={self.kid!r}, algorithm={self._algorithm}): {e}"
+            ) from e
+        return exported
+
     def sign(self, claims: Dict[str, Any]) -> str:
         """Produce a compact JWT carrying ``claims`` plus the standard claims."""
         if not self._issuer:
