@@ -105,6 +105,47 @@ Essentials:
   **persistent_store_encoding**, **transparency_log_sign_algo**, **signed_attributes**: durable attestation
 - **require_allow_list_signatures**: require signed allowlists (bool)
 
+JWKS ENDPOINT
+=============
+
+The verifier serves its public signing key(s) at
+``GET /.well-known/jwks.json`` in standard JWK Set format (RFC 7517);
+``HEAD`` is supported as well and returns the same headers without a
+body. The
+endpoint is public (no client certificate required over TLS) and serves
+public key material only. The response carries ``Content-Type:
+application/jwk-set+json``, a hardcoded ``Cache-Control: max-age=300,
+public`` header, and ``Access-Control-Allow-Origin: *`` (public key
+material). Requests carrying a nonempty malformed ``Authorization``
+header receive HTTP 401 on this endpoint, as on the other public GET
+routes; an empty header value is treated as an absent header.
+
+The ``max-age=300`` header is the freshness lifetime of the served key set:
+a cache that can reach the verifier serves a copy no older than five
+minutes. Refreshing on an unknown ``kid`` is relying-party policy -- an
+HTTP cache does not inspect tokens, so that refresh must bypass
+intervening caches while the old set is still fresh. RFC 9111 lets a
+disconnected cache serve a stale response, so a removed key can stay
+available beyond five minutes; a hard key-removal deadline is a consumer
+policy, not something the header enforces. A relying party that fetches the key set only
+once (the trustee KBS reads ``trusted_jwk_sets`` at startup and never
+re-fetches) retains a removed key until it restarts; key rotation requires
+notifying such consumers. The endpoint also serves the key while the
+verifier runs unsigned (no usable issuer): the key itself is real, and it
+persists across restarts as long as the key file survives them (an
+auto-generated key on nonpersistent storage is regenerated, and tokens
+signed with the earlier key will no longer verify), so a relying party
+that fetches it before ``jwt_issuer`` is set will verify tokens once
+signing resumes.
+
+Relying parties fetch the JWKS over HTTPS and must trust the verifier's
+TLS certificate. With the default generated CA (``tls_dir = generate``),
+import the CA certificate into the relying party's system trust store or
+point its TLS library at the CA file; common JWKS clients, including the
+trustee KBS, offer no configuration option for a custom CA. The configured
+URL must be the full ``/.well-known/jwks.json`` path; a bare issuer URL is
+not a valid key source.
+
 ENVIRONMENT
 ===========
 

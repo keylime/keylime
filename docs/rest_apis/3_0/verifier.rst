@@ -280,6 +280,10 @@ For details on authentication requirements, see :doc:`../../user_guide/authentic
 
     **Authentication**: mTLS (admin) or PoP bearer token (own agent only)
 
+    :statuscode 200: JWK Set returned
+    :statuscode 401: ``Authorization`` header present but not a valid ``Bearer`` token
+    :statuscode 405: Method other than GET or HEAD
+
     **Example response**:
 
     .. sourcecode:: json
@@ -606,3 +610,49 @@ When an attestation fails, the ``failure_reason`` field provides the cause:
      - TPM quote signature invalid or evidence integrity check failed
    * - ``policy_violation``
      - Evidence is valid but violates the configured attestation policy
+
+JWKS Endpoint
+"""""""""""""
+
+.. http:get:: /.well-known/jwks.json
+
+    Serves the verifier's public signing key(s) as a JSON Web Key Set
+    (RFC 7517), so relying parties can verify signed attestation results
+    without manual key distribution. The endpoint is served at the domain
+    root and is not versioned: the keys apply to every API version.
+
+    **Authentication**: none (public key material; TLS with a client
+    certificate is not required). A request carrying a ``Bearer`` token
+    that the verifier cannot resolve still gets 401, same as on every
+    other route.
+
+    **Response headers**:
+
+    * ``Content-Type: application/jwk-set+json``
+    * ``Cache-Control: max-age=300, public``
+    * ``Access-Control-Allow-Origin: *``
+
+    Each key in the ``keys`` array carries the RFC 7638 thumbprint as
+    ``kid`` -- the same value the JWT ``kid`` header carries -- plus
+    ``use: "sig"`` and the configured ``alg``.
+
+    ``HEAD`` is supported for cache probes and returns the same headers
+    without a body.
+
+    **Example response**:
+
+    .. sourcecode:: json
+
+        {
+          "keys": [
+            {
+              "kty": "EC",
+              "use": "sig",
+              "alg": "ES256",
+              "kid": "<key-id>",
+              "crv": "P-256",
+              "x": "<base64url>",
+              "y": "<base64url>"
+            }
+          ]
+        }
