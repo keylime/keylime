@@ -12,6 +12,19 @@ from keylime.failure import Component, Failure
 from keylime.verification.tpm_engine import TPMEngine
 
 
+class TestTPMEngineSchemeKeyAlgorithm(unittest.TestCase):
+    """Tests for the signature scheme to key algorithm mapping used in capability validation"""
+
+    def test_maps_schemes_to_key_algorithms(self):
+        self.assertEqual(TPMEngine._scheme_key_algorithm("rsassa"), "rsa")
+        self.assertEqual(TPMEngine._scheme_key_algorithm("rsapss"), "rsa")
+        self.assertEqual(TPMEngine._scheme_key_algorithm("ecdsa"), "ecc")
+        self.assertEqual(TPMEngine._scheme_key_algorithm("ecschnorr"), "ecc")
+
+    def test_unknown_scheme_returns_none(self):
+        self.assertIsNone(TPMEngine._scheme_key_algorithm("not-a-scheme"))
+
+
 class TestTPMEngineProcessResults(unittest.TestCase):
     """Tests for TPMEngine._process_results method behavior"""
 

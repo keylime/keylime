@@ -3,7 +3,7 @@
 import math
 import time
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 from keylime import agent_util, config, keylime_logging, push_agent_monitor
 from keylime.agentstates import AgentAttestState, TPMClockInfo
@@ -43,6 +43,13 @@ class TPMEngine(VerificationEngine):
         if self.attestation.system_info is not None:
             self.attestation.system_info.validate_required("boot_time")
 
+    @staticmethod
+    def _scheme_key_algorithm(scheme: str) -> Optional[str]:
+        try:
+            return algorithms.Sign(scheme).key_algorithm.value
+        except (ValueError, NotImplementedError):
+            return None
+
     def _validate_tpm_quote_items(self) -> None:
         # pylint: disable=protected-access
         allowable_sig_schemes = self.attestation.agent.accept_tpm_signing_algs
@@ -81,10 +88,10 @@ class TPMEngine(VerificationEngine):
             for key in item.capabilities.certification_keys:
                 key_alg = key.key_algorithm
 
-                if not [scheme for scheme in item_sig_schemes if scheme.startswith(key_alg)]:
+                if not [scheme for scheme in item_sig_schemes if self._scheme_key_algorithm(scheme) == key_alg]:
                     key._add_error("key_algorithm", "must be compatible with a given signature schemes")
 
-                if [scheme for scheme in allowable_sig_schemes if scheme.startswith(key_alg)]:
+                if [scheme for scheme in allowable_sig_schemes if self._scheme_key_algorithm(scheme) == key_alg]:
                     useable_key_found = True
 
             if not useable_key_found:
