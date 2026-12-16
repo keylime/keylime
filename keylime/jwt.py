@@ -76,7 +76,7 @@ ALGORITHM_KEY_PARAMS: Dict[str, Tuple[str, Optional[str]]] = {
     "ES256K": (
         "EC",
         "secp256k1",
-    ),  # JOSE registers the curve as "P-256K" (RFC 8812); jwcrypto stores it under its SEC name
+    ),  # RFC 8812 registers the curve as "secp256k1" (its SEC name); "P-256K" was the draft spelling
     "Ed25519": ("OKP", "Ed25519"),
     "Ed448": ("OKP", "Ed448"),
     "EdDSA": ("OKP", "Ed25519"),
