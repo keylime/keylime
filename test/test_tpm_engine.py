@@ -433,6 +433,207 @@ class TestTPMEngineProcessResults(unittest.TestCase):
         self.assertEqual(self.mock_agent.attestation_count, 1)
         self.assertEqual(self.mock_attestation.evaluation, "pass")
 
+    @patch("keylime.verification.tpm_engine.config.get")
+    @patch("keylime.verification.tpm_engine.agent_util.is_push_mode_agent")
+    @patch("keylime.verification.tpm_engine.push_agent_monitor.schedule_agent_timeout")
+    @patch("keylime.verification.tpm_engine.config.getboolean")
+    def test_process_results_push_pcr_failure_persists_last_event_and_severity(
+        self, mock_getboolean, _mock_schedule_timeout, mock_is_push_mode, mock_config_get
+    ):
+        """Failed PCR validation should persist last_event_id and severity_level on the committed agent"""
+        mock_config_get.return_value = "push"
+        mock_getboolean.return_value = True
+        mock_is_push_mode.return_value = True
+
+        self.mock_agent.consecutive_attestation_failures = 0
+        self.mock_agent.severity_level = 0
+        self.mock_agent.last_event_id = "stale.event"
+        self.mock_attestation.previous_authenticated_attestation = None
+
+        failure = Failure(Component.PCR_VALIDATION)
+        failure.add_event(
+            "invalid_pcr_0",
+            {"context": "PCR value is not in allowlist", "got": "0x00", "expected": "0x11"},
+            True,
+        )
+        highest_severity_event = failure.highest_severity_event
+        self.assertIsNotNone(highest_severity_event)
+        self.assertEqual(
+            highest_severity_event.event_id if highest_severity_event is not None else None,
+            "pcr_validation.invalid_pcr_0",
+        )
+
+        with patch.object(self.engine, "_select_ima_log_item", return_value=None):
+            with patch.object(self.engine, "_determine_failure_reason"):
+                with patch.object(type(self.engine), "attest_state", new_callable=PropertyMock, return_value=None):
+                    with patch.object(
+                        type(self.engine), "failure_reason", new_callable=PropertyMock, return_value=None
+                    ):
+                        self.engine._clear_agent_fields()
+                        self.engine._process_results(failure)
+
+        self.assertEqual(self.mock_agent.last_event_id, "pcr_validation.invalid_pcr_0")
+        self.assertIsNotNone(self.mock_agent.severity_level)
+        highest_severity = failure.highest_severity
+        self.assertEqual(
+            self.mock_agent.severity_level,
+            highest_severity.severity if highest_severity is not None else None,
+        )
+        self.assertEqual(self.mock_attestation.evaluation, "fail")
+
+    def _run_verification_step(self, failure):
+        """Run one _clear_agent_fields + _process_results cycle, as verify_evidence() does"""
+        with patch.object(self.engine, "_extend_auth_token"):
+            with patch.object(self.engine, "_select_ima_log_item", return_value=None):
+                with patch.object(self.engine, "_determine_failure_reason"):
+                    with patch.object(type(self.engine), "attest_state", new_callable=PropertyMock, return_value=None):
+                        with patch.object(
+                            type(self.engine), "failure_reason", new_callable=PropertyMock, return_value=None
+                        ):
+                            self.engine._clear_agent_fields()
+                            self.engine._process_results(failure)
+
+    @patch("keylime.verification.tpm_engine.config.get")
+    @patch("keylime.verification.tpm_engine.agent_util.is_push_mode_agent")
+    @patch("keylime.verification.tpm_engine.push_agent_monitor.schedule_agent_timeout")
+    @patch("keylime.verification.tpm_engine.config.getboolean")
+    def test_process_results_push_fail_pass_fail_differently_updates_failure_cause(
+        self, mock_getboolean, _mock_schedule_timeout, mock_is_push_mode, mock_config_get
+    ):
+        """PCR fail, then clean pass, then IMA fail: agent failure cause must track the latest attestation
+
+        The fields must show the PCR cause after step 1, be null after the passing step 2
+        (even though auto_recover_attestation_failures=False leaves the consecutive-failure
+        counter untouched), and show the IMA cause -- not the stale PCR one -- after step 3.
+        A previous authenticated attestation exists throughout, so _clear_agent_fields()
+        early-returns and cannot be relied on to clear the stale cause.
+        """
+
+        def getboolean_side_effect(_section, key, fallback=None):
+            if key == "auto_recover_attestation_failures":
+                return False
+            if key == "extend_token_on_attestation":
+                return True
+            return fallback
+
+        mock_config_get.return_value = "push"
+        mock_getboolean.side_effect = getboolean_side_effect
+        mock_is_push_mode.return_value = True
+
+        self.mock_agent.consecutive_attestation_failures = 0
+        self.mock_agent.severity_level = None
+        self.mock_agent.last_event_id = None
+        self.mock_attestation.previous_authenticated_attestation = MagicMock()
+
+        # Step 1: PCR allowlist mismatch
+        pcr_failure = Failure(Component.PCR_VALIDATION)
+        pcr_failure.add_event(
+            "invalid_pcr_0",
+            {"context": "PCR value is not in allowlist", "got": "0x00", "expected": "0x11"},
+            True,
+        )
+        self._run_verification_step(pcr_failure)
+
+        self.assertEqual(self.mock_attestation.evaluation, "fail")
+        self.assertEqual(self.mock_agent.consecutive_attestation_failures, 1)
+        self.assertEqual(self.mock_agent.last_event_id, "pcr_validation.invalid_pcr_0")
+        self.assertEqual(
+            self.mock_agent.severity_level,
+            pcr_failure.highest_severity.severity if pcr_failure.highest_severity is not None else None,
+        )
+
+        # Step 2: clean quote passes; failure cause clears, blocked-recovery counter does not
+        self._run_verification_step(None)
+
+        self.assertEqual(self.mock_attestation.evaluation, "pass")
+        self.assertEqual(self.mock_agent.consecutive_attestation_failures, 1)
+        self.assertIsNone(self.mock_agent.last_event_id)
+        self.assertIsNone(self.mock_agent.severity_level)
+
+        # Step 3: IMA failure must surface its own cause, not the stale PCR one
+        ima_failure = Failure(Component.IMA)
+        ima_failure.add_event(
+            "pcr_mismatch",
+            {"context": "IMA PCR value does not match the IMA log"},
+            True,
+        )
+        self._run_verification_step(ima_failure)
+
+        self.assertEqual(self.mock_attestation.evaluation, "fail")
+        self.assertEqual(self.mock_agent.consecutive_attestation_failures, 2)
+        self.assertEqual(self.mock_agent.last_event_id, "ima.pcr_mismatch")
+        self.assertEqual(
+            self.mock_agent.severity_level,
+            ima_failure.highest_severity.severity if ima_failure.highest_severity is not None else None,
+        )
+
+    @patch("keylime.verification.tpm_engine.config.getboolean")
+    @patch("keylime.verification.tpm_engine.agent_util.is_push_mode_agent")
+    @patch("keylime.verification.tpm_engine.push_agent_monitor.schedule_agent_timeout")
+    def test_process_results_push_success_leaves_severity_fields_cleared(
+        self, _mock_schedule_timeout, mock_is_push_mode, mock_getboolean
+    ):
+        """Successful attestation should leave severity_level and last_event_id as None after clearing"""
+        mock_getboolean.return_value = True
+        mock_is_push_mode.return_value = True
+
+        self.mock_agent.consecutive_attestation_failures = 0
+        self.mock_agent.severity_level = 6
+        self.mock_agent.last_event_id = "pcr_validation.invalid_pcr_0"
+        self.mock_attestation.previous_authenticated_attestation = None
+
+        with patch.object(self.engine, "_extend_auth_token"):
+            with patch.object(self.engine, "_select_ima_log_item", return_value=None):
+                with patch.object(self.engine, "_determine_failure_reason"):
+                    with patch.object(type(self.engine), "attest_state", new_callable=PropertyMock, return_value=None):
+                        with patch.object(
+                            type(self.engine), "failure_reason", new_callable=PropertyMock, return_value=None
+                        ):
+                            self.engine._clear_agent_fields()
+                            self.engine._process_results(None)
+
+        self.assertIsNone(self.mock_agent.severity_level)
+        self.assertIsNone(self.mock_agent.last_event_id)
+        self.assertEqual(self.mock_attestation.evaluation, "pass")
+
+    @patch("keylime.verification.tpm_engine.config.get")
+    @patch("keylime.verification.tpm_engine.agent_util.is_push_mode_agent")
+    @patch("keylime.verification.tpm_engine.push_agent_monitor.schedule_agent_timeout")
+    @patch("keylime.verification.tpm_engine.config.getboolean")
+    def test_process_results_push_failure_without_severity_event_does_not_crash(
+        self, mock_getboolean, _mock_schedule_timeout, mock_is_push_mode, mock_config_get
+    ):
+        """Failure without a highest-severity event should not crash and should leave severity fields as None"""
+        mock_config_get.return_value = "push"
+        mock_getboolean.return_value = True
+        mock_is_push_mode.return_value = True
+
+        self.mock_agent.consecutive_attestation_failures = 0
+        self.mock_agent.severity_level = 6
+        self.mock_agent.last_event_id = "pcr_validation.invalid_pcr_0"
+        # Previous authenticated attestation exists, so _clear_agent_fields() early-returns;
+        # the stale cause must still not survive this failure
+        self.mock_attestation.previous_authenticated_attestation = MagicMock()
+
+        failure = Failure(Component.PCR_VALIDATION)
+        failure.recoverable = False
+        self.assertTrue(failure)
+        self.assertIsNone(failure.highest_severity_event)
+        self.assertIsNone(failure.highest_severity)
+
+        with patch.object(self.engine, "_select_ima_log_item", return_value=None):
+            with patch.object(self.engine, "_determine_failure_reason"):
+                with patch.object(type(self.engine), "attest_state", new_callable=PropertyMock, return_value=None):
+                    with patch.object(
+                        type(self.engine), "failure_reason", new_callable=PropertyMock, return_value=None
+                    ):
+                        self.engine._clear_agent_fields()
+                        self.engine._process_results(failure)
+
+        self.assertIsNone(self.mock_agent.severity_level)
+        self.assertIsNone(self.mock_agent.last_event_id)
+        self.assertEqual(self.mock_attestation.evaluation, "fail")
+
 
 class TestTPMEngineFreshPolicy(unittest.TestCase):
     """Tests for TPMEngine fresh policy loading"""
