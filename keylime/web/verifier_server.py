@@ -18,6 +18,7 @@ from keylime.authorization.provider import Action
 from keylime.common import states
 from keylime.db.keylime_db import SessionManager, make_engine
 from keylime.db.verifier_db import VerfierMain
+from keylime.failure import set_severity_config
 from keylime.models.verifier.auth_session import AuthSession
 from keylime.web.base.server import Server
 from keylime.web.verifier.agent_controller import AgentController
@@ -36,6 +37,7 @@ class VerifierServer(Server):
     def __init__(self) -> None:
         super().__init__()
         self._init_jwt_signer()
+        self._init_severity_config()
         self._prepare_agents_on_startup()
         self._clear_stale_sessions_on_startup()
         self._all_agents: List[VerfierMain] = []
@@ -137,6 +139,22 @@ class VerifierServer(Server):
             signing_key, algorithm, issuer=issuer or None, expiration_seconds=expiration
         )
         logger.info("JWT signing ready, algorithm=%s kid=%s", algorithm, self.jwt_signer.kid)
+
+    def _init_severity_config(self) -> None:
+        """Load the configured severity rules before workers are forked.
+
+        This must run in the parent process before forking: forked workers
+        inherit the configured rules. Push-mode workers never run
+        cloud_verifier_tornado's lazy verifier initialization (which also
+        calls set_severity_config), so without this they would tag every
+        failure event with the default maximum severity instead of the
+        configured severity_policy, and the resulting
+        failure.highest_severity.severity persisted on the agent would not
+        reflect the configured policy.
+        """
+        set_severity_config(
+            config.getlist("verifier", "severity_labels"), config.getlist("verifier", "severity_policy")
+        )
 
     def _pre_fork(self) -> None:
         """Query agents from database before forking (only needed for PULL mode)."""
