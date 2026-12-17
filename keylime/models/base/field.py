@@ -119,8 +119,8 @@ class ModelField:
         if not name:
             name = self.name
 
-        column_args = (name,) + self.column_args[1:]
-        return Column(*column_args, **self.column_kwargs)
+        column_args = self.column_args
+        return Column(name, column_args[1], *column_args[2:], **self.column_kwargs)
 
     @property
     def parent(self) -> "BasicModelMeta":
