@@ -9,13 +9,17 @@ Tests cover:
 
 # pylint: disable=protected-access
 
+import asyncio
+import base64
+import json
 import unittest
 from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
 
 from keylime import cloud_verifier_tornado
+from keylime.cloud_verifier_tornado import VerifyEvidenceHandler
 
 
 class TestPendingEventRegistry(unittest.TestCase):
@@ -450,6 +454,539 @@ class TestBulkGetHandlerRaceCondition(unittest.TestCase):
         self.assertIn("agent-aaa", result)
         self.assertNotIn("agent-bbb", result)  # deleted agent is skipped
         self.assertIn("agent-ccc", result)
+
+
+class TestVerifyEvidenceDispatch(unittest.TestCase):
+    """Verify the evidence-type dispatch and the SEV-SNP verification wrapper."""
+
+    def _handler(self, body):
+        handler = VerifyEvidenceHandler.__new__(VerifyEvidenceHandler)
+        handler.request = MagicMock()
+        handler.request.uri = "/v2.1/verify/evidence"
+        handler.request.path = "/v2.1/verify/evidence"
+        handler.request.body = json.dumps(body).encode()
+        handler._req_handler_override = MagicMock()
+        return handler
+
+    def test_post_dispatches_tpm_evidence(self):
+        """tpm evidence is verified through _tpm_verify and its claims returned."""
+        handler = self._handler({"type": "tpm", "data": {"quote": "q"}})
+        with (
+            patch("keylime.cloud_verifier_tornado.web_util.get_restful_params", return_value={"verify": "evidence"}),
+            patch.object(VerifyEvidenceHandler, "_tpm_verify", return_value=({"claim": 1}, None)) as mock_tpm,
+            patch.object(VerifyEvidenceHandler, "_tee_verify") as mock_tee,
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+        ):
+            handler.post()
+
+        mock_tpm.assert_called_once_with({"quote": "q"})
+        mock_tee.assert_not_called()
+        self.assertEqual(mock_echo.call_args[0][3]["claims"], {"claim": 1})
+
+    def test_post_dispatches_tee_evidence(self):
+        """tee evidence is verified through _tee_verify and its claims returned."""
+        handler = self._handler({"type": "tee", "data": {"tee": "snp"}})
+        with (
+            patch("keylime.cloud_verifier_tornado.web_util.get_restful_params", return_value={"verify": "evidence"}),
+            patch.object(VerifyEvidenceHandler, "_tpm_verify") as mock_tpm,
+            patch.object(VerifyEvidenceHandler, "_tee_verify", return_value=({"claim": 2}, None)) as mock_tee,
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+        ):
+            handler.post()
+
+        mock_tee.assert_called_once_with({"tee": "snp"})
+        mock_tpm.assert_not_called()
+        self.assertEqual(mock_echo.call_args[0][3]["claims"], {"claim": 2})
+
+    def test_sev_snp_verify_returns_snp_claims(self):
+        """_sev_snp_verify forwards the decoded report and returns the claims from snp.verify_attestation."""
+        handler = VerifyEvidenceHandler.__new__(VerifyEvidenceHandler)
+        report = b"snp-report-bytes"
+        data = {"snp-report": base64.b64encode(report).decode("ascii")}
+        with patch(
+            "keylime.cloud_verifier_tornado.snp.verify_attestation", return_value=({"snp": "claim"}, None)
+        ) as mock:
+            claims, failure = handler._sev_snp_verify(data, b"nonce", b"x", b"y")
+
+        mock.assert_called_once_with(report, b"nonce", b"x", b"y")
+        self.assertEqual(claims, {"snp": "claim"})
+        self.assertIsNone(failure)
+
+
+class TestProcessAgentFailureCounter(unittest.IsolatedAsyncioTestCase):
+    """Verify legacy PULL poller increments and persists total_attestation_failures."""
+
+    def setUp(self):
+        from sqlalchemy import create_engine  # pylint: disable=import-outside-toplevel
+
+        from keylime.db.keylime_db import SessionManager  # pylint: disable=import-outside-toplevel
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        self.engine = create_engine("sqlite://")
+        VerfierMain.metadata.create_all(self.engine, checkfirst=True)
+        self.session_manager = SessionManager()
+        self.agent_id = "pull-test-agent-1"
+
+        with self.session_manager.session_context(self.engine) as session:
+            session.add(
+                VerfierMain(
+                    agent_id=self.agent_id,
+                    ip="127.0.0.1",
+                    port=9002,
+                    operational_state=1,  # START
+                    attestation_count=0,
+                    consecutive_attestation_failures=None,
+                    total_attestation_failures=0,
+                    accept_attestations=True,
+                )
+            )
+
+    @contextmanager
+    def _fake_session_context(self):
+        with self.session_manager.session_context(self.engine) as session:
+            yield session
+
+    def _make_agent_dict(self, **overrides):
+        agent = {
+            "agent_id": self.agent_id,
+            "ip": "127.0.0.1",
+            "port": 9002,
+            "operational_state": 3,  # GET_QUOTE
+            "severity_level": None,
+            "last_event_id": None,
+            "attestation_count": 0,
+            "consecutive_attestation_failures": None,
+            "total_attestation_failures": 0,
+            "num_retries": 0,
+            "pending_event": None,
+            "request_timeout": 5.0,
+        }
+        agent.update(overrides)
+        return agent
+
+    def _get_db_agent(self):
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        with self.session_manager.session_context(self.engine) as session:
+            row = session.query(VerfierMain).filter_by(agent_id=self.agent_id).one()
+            return {
+                "operational_state": row.operational_state,
+                "severity_level": row.severity_level,
+                "last_event_id": row.last_event_id,
+                "total_attestation_failures": row.total_attestation_failures,
+                "consecutive_attestation_failures": row.consecutive_attestation_failures,
+            }
+
+    def test_from_db_obj_includes_total_attestation_failures(self):
+        """_from_db_obj exposes the counter so polled agents read it from the database row."""
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        with self.session_manager.session_context(self.engine) as session:
+            row = session.query(VerfierMain).filter_by(agent_id=self.agent_id).one()
+
+        agent = cloud_verifier_tornado._from_db_obj(row)
+
+        self.assertEqual(agent["total_attestation_failures"], 0)
+
+    async def test_failed_and_invalid_quote_increment_and_persist(self):
+        """FAILED and INVALID_QUOTE each increment total_attestation_failures once and persist atomically."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict()
+
+        irrecoverable_failure = Failure(Component.QUOTE_VALIDATION)
+        irrecoverable_failure.add_event("invalid_quote", "bad quote", False)
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error") as mock_notify,
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, irrecoverable_failure)
+
+        mock_notify.assert_awaited_once()
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.INVALID_QUOTE)
+        self.assertEqual(db_state["total_attestation_failures"], 1)
+        self.assertIsNone(db_state["consecutive_attestation_failures"])
+
+        # Subsequent FAILED transition accumulates to 2 without duplicate increment
+        failed_failure = Failure(Component.INTERNAL, ["verifier"])
+        failed_failure.add_event("no_quote", "agent unreachable", False)
+
+        # Reset severity_level to verify FAILED state transition is also persisted with incremented counter
+        agent["severity_level"] = None
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.FAILED, failed_failure)
+
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.FAILED)
+        self.assertEqual(db_state["total_attestation_failures"], 2)
+        self.assertIsNone(db_state["consecutive_attestation_failures"])
+
+    async def test_recoverable_failures_accumulate_and_recovery_preserves_total(self):
+        """Repeated recoverable failures accumulate (even at same severity) and recovery does not reset total."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(total_attestation_failures=None, consecutive_attestation_failures=2)
+
+        def _make_recoverable_failure():
+            f = Failure(Component.IMA)
+            f.add_event("recoverable_err", "transient failure", True)
+            f.highest_severity = MagicMock(severity=1)
+            return f
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.invoke_get_quote") as mock_invoke,
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, _make_recoverable_failure())
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, _make_recoverable_failure())
+
+        self.assertEqual(mock_invoke.await_count, 2)
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["total_attestation_failures"], 2)
+        self.assertEqual(db_state["consecutive_attestation_failures"], 2)
+
+        # Successful recovery to GET_QUOTE does not reset total_attestation_failures
+        agent["operational_state"] = states.GET_QUOTE
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.config.getfloat", return_value=0.0),
+            patch("keylime.cloud_verifier_tornado.invoke_get_quote"),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.GET_QUOTE)
+
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.GET_QUOTE)
+        self.assertEqual(db_state["total_attestation_failures"], 2)
+        self.assertEqual(db_state["consecutive_attestation_failures"], 2)
+
+    async def test_invoke_get_quote_failure_paths_increment_via_process_agent(self):
+        """invoke_get_quote -> process_agent increments total_attestation_failures on HTTP error and bad quote."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(
+            ssl_context=None,
+            supported_version="2.1",
+            tpm_policy='{"mask": "0x0"}',
+            ima_pcrs=[],
+            next_ima_ml_entry=0,
+            nonce="nonce",
+            public_key="pk",
+            b64_encrypted_V="",
+            v=None,
+        )
+
+        # 1. HTTP 503 -> FAILED -> process_agent increments to 1
+        bad_http_resp = MagicMock(status_code=503, body=b"")
+        with (
+            patch("keylime.cloud_verifier_tornado.tornado_requests.request", new=AsyncMock(return_value=bad_http_resp)),
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.invoke_get_quote(agent, None, "", False)
+            await asyncio.sleep(0)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+
+        # 2. HTTP 200 with invalid quote -> INVALID_QUOTE -> process_agent increments to 2
+        agent["ssl_context"] = None
+        agent["pending_event"] = None
+        agent["request_timeout"] = 5.0
+        agent["severity_level"] = None
+        ok_http_resp = MagicMock(status_code=200, body=b'{"results": {}}')
+        quote_failure = Failure(Component.QUOTE_VALIDATION)
+        quote_failure.add_event("bad_quote", "quote failed", False)
+
+        with (
+            patch("keylime.cloud_verifier_tornado.tornado_requests.request", new=AsyncMock(return_value=ok_http_resp)),
+            patch("keylime.cloud_verifier_tornado.get_AgentAttestStates") as mock_states,
+            patch(
+                "keylime.cloud_verifier_tornado.cloud_verifier_common.process_quote_response",
+                return_value=quote_failure,
+            ),
+            patch("keylime.cloud_verifier_tornado.store_attestation_state"),
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            mock_states.return_value.get_by_agent_id.return_value = MagicMock()
+            await cloud_verifier_tornado.invoke_get_quote(agent, None, "", False)
+            await asyncio.sleep(0)
+
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.INVALID_QUOTE)
+        self.assertEqual(db_state["total_attestation_failures"], 2)
+
+    async def test_persistence_retry_does_not_double_count(self):
+        """A persistence retry with the same Failure object increments total_attestation_failures only once."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict()
+        failure = Failure(Component.QUOTE_VALIDATION)
+        failure.add_event("invalid_quote", "bad quote", False)
+
+        call_count = 0
+
+        @contextmanager
+        def flaky_session_context():
+            nonlocal call_count
+            call_count += 1
+            # 1st call: initial read; 2nd call: third DB op (fail once); 3rd+: retry succeeds
+            if call_count == 2:
+                raise RuntimeError("transient DB error")
+            with self.session_manager.session_context(self.engine) as session:
+                yield session
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", flaky_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, failure)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+
+        # A subsequent distinct failure still increments to 2
+        next_failure = Failure(Component.QUOTE_VALIDATION)
+        next_failure.add_event("invalid_quote_2", "bad quote again", False)
+        agent["severity_level"] = None
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, next_failure)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 2)
+
+    async def test_retry_exhaustion_uses_fresh_default_failure_per_agent(self):
+        """GET_QUOTE_RETRY exhaustion creates a fresh Failure per invocation, not a shared default."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        second_agent_id = "pull-test-agent-2"
+        with self.session_manager.session_context(self.engine) as session:
+            session.add(
+                VerfierMain(
+                    agent_id=second_agent_id,
+                    ip="127.0.0.2",
+                    port=9002,
+                    operational_state=states.GET_QUOTE,
+                    attestation_count=0,
+                    consecutive_attestation_failures=None,
+                    total_attestation_failures=0,
+                    accept_attestations=True,
+                )
+            )
+
+        def agent_for(agent_id, ip):
+            return self._make_agent_dict(agent_id=agent_id, ip=ip, operational_state=states.GET_QUOTE, num_retries=5)
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.config.getint", return_value=5),
+        ):
+            await cloud_verifier_tornado.process_agent(agent_for(self.agent_id, "127.0.0.1"), states.GET_QUOTE_RETRY)
+            await cloud_verifier_tornado.process_agent(agent_for(second_agent_id, "127.0.0.2"), states.GET_QUOTE_RETRY)
+
+        for agent_id in (self.agent_id, second_agent_id):
+            with self.session_manager.session_context(self.engine) as session:
+                row = session.query(VerfierMain).filter_by(agent_id=agent_id).one()
+            self.assertEqual(row.operational_state, states.FAILED)
+            self.assertEqual(row.total_attestation_failures, 1)
+
+    async def test_recoverable_failure_increments_atomically_on_engine_value(self):
+        """A recoverable failure increments on top of a value persisted concurrently by TPMEngine."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(operational_state=states.GET_QUOTE, total_attestation_failures=0)
+
+        with self.session_manager.session_context(self.engine) as session:
+            session.query(VerfierMain).filter_by(agent_id=self.agent_id).update({"total_attestation_failures": 1})
+
+        recoverable_failure = Failure(Component.IMA)
+        recoverable_failure.add_event("recoverable_err", "transient failure", True)
+        recoverable_failure.highest_severity = MagicMock(severity=1)
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.invoke_get_quote"),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, recoverable_failure)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 2)
+
+    async def test_provide_v_key_delivery_failure_does_not_increment(self):
+        """Key-delivery errors from invoke_provide_v do not increment total_attestation_failures."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(operational_state=states.PROVIDE_V)
+        key_delivery_failure = Failure(Component.INTERNAL, ["verifier"])
+        key_delivery_failure.add_event("provide_v_failed", "HTTP 403 from agent", False)
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.FAILED, key_delivery_failure)
+
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.FAILED)
+        self.assertEqual(db_state["total_attestation_failures"], 0)
+
+    async def test_interleaved_engine_failure_not_overwritten_by_poller(self):
+        """Poller state transitions preserve DB increments made concurrently by TPMEngine."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        # Poller holds stale in-memory total_attestation_failures=0
+        agent = self._make_agent_dict(operational_state=states.GET_QUOTE, total_attestation_failures=0)
+
+        # Simulate TPMEngine._process_results incrementing total_attestation_failures in DB to 1
+        with self.session_manager.session_context(self.engine) as session:
+            session.query(VerfierMain).filter_by(agent_id=self.agent_id).update({"total_attestation_failures": 1})
+
+        # Poller performs a normal GET_QUOTE transition; must not overwrite 1 with stale 0
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.config.getfloat", return_value=0.0),
+            patch("keylime.cloud_verifier_tornado.invoke_get_quote"),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.GET_QUOTE)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+
+        # Subsequent poller failure increments from stored 1 -> 2
+        poller_failure = Failure(Component.QUOTE_VALIDATION)
+        poller_failure.add_event("invalid_quote", "bad quote", False)
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error"),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, poller_failure)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 2)
+
+    async def test_key_delivery_failure_retry_keeps_classification(self):
+        """A persistence retry of a key-delivery failure does not count it as an attestation failure."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(operational_state=states.PROVIDE_V)
+        key_delivery_failure = Failure(Component.INTERNAL, ["verifier"])
+        key_delivery_failure.add_event("provide_v_failed", "HTTP 403 from agent", False)
+
+        call_count = 0
+
+        @contextmanager
+        def flaky_session_context():
+            nonlocal call_count
+            call_count += 1
+            # 1st call: initial read; 2nd call: failure-state write fails once.
+            # process_agent mutates agent["operational_state"] to FAILED before that
+            # write, so the retry must reuse the original (key-delivery) classification.
+            if call_count == 2:
+                raise RuntimeError("transient DB error")
+            with self.session_manager.session_context(self.engine) as session:
+                yield session
+
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", flaky_session_context),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.FAILED, key_delivery_failure)
+
+        db_state = self._get_db_agent()
+        self.assertEqual(db_state["operational_state"], states.FAILED)
+        self.assertEqual(db_state["total_attestation_failures"], 0)
+
+    async def test_update_agent_api_version_does_not_overwrite_counter(self):
+        """Version negotiation writes only the negotiated version, never a stale counter."""
+        from keylime.db.verifier_db import VerfierMain  # pylint: disable=import-outside-toplevel
+
+        # Counter persisted by another writer while the in-memory copy still says 0
+        with self.session_manager.session_context(self.engine) as session:
+            session.query(VerfierMain).filter_by(agent_id=self.agent_id).update({"total_attestation_failures": 1})
+
+        agent = self._make_agent_dict(supported_version="1.0", ssl_context=None, total_attestation_failures=0)
+        response = MagicMock(status_code=200, body=json.dumps({"results": {"supported_versions": ["2.0"]}}).encode())
+
+        versions = {"1.0": (1, 0), "2.0": (2, 0)}
+        with (
+            patch("keylime.cloud_verifier_tornado.tornado_requests.request", new=AsyncMock(return_value=response)),
+            patch("keylime.cloud_verifier_tornado.keylime_api_version.negotiate_version", return_value="2.0"),
+            patch("keylime.cloud_verifier_tornado.keylime_api_version.validate_version", return_value=True),
+            patch("keylime.cloud_verifier_tornado.str_to_version", side_effect=versions.get),
+            patch("keylime.cloud_verifier_tornado.session_context", self._fake_session_context),
+        ):
+            updated = await cloud_verifier_tornado.update_agent_api_version(agent)
+
+        self.assertIsNotNone(updated)
+        assert updated is not None  # narrows the type for pyright
+        self.assertEqual(updated["supported_version"], "2.0")
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+
+    async def test_recoverable_failure_write_error_retries_before_polling(self):
+        """A failed counter write is retried before the poller requests another quote."""
+        from keylime.common import states  # pylint: disable=import-outside-toplevel
+        from keylime.failure import Component, Failure  # pylint: disable=import-outside-toplevel
+
+        agent = self._make_agent_dict(operational_state=states.GET_QUOTE)
+        recoverable_failure = Failure(Component.IMA)
+        recoverable_failure.add_event("recoverable_err", "transient failure", True)
+        recoverable_failure.highest_severity = MagicMock(severity=1)
+
+        call_count = 0
+
+        @contextmanager
+        def flaky_session_context():
+            nonlocal call_count
+            call_count += 1
+            # 1st call: initial read; 2nd call: counter write fails once
+            if call_count == 2:
+                raise SQLAlchemyError("transient DB error")
+            with self.session_manager.session_context(self.engine) as session:
+                yield session
+
+        quote = AsyncMock()
+        with (
+            patch("keylime.cloud_verifier_tornado.session_context", flaky_session_context),
+            patch("keylime.cloud_verifier_tornado.notify_error", new=AsyncMock()),
+            patch("keylime.cloud_verifier_tornado.verifier_read_policy_from_cache", return_value=""),
+            patch("keylime.cloud_verifier_tornado.invoke_get_quote", new=quote),
+        ):
+            await cloud_verifier_tornado.process_agent(agent, states.INVALID_QUOTE, recoverable_failure)
+            # The failed write must be retried before the poller moves on
+            self.assertEqual(self._get_db_agent()["total_attestation_failures"], 0)
+            self.assertEqual(quote.await_count, 0)
+
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        self.assertEqual(self._get_db_agent()["total_attestation_failures"], 1)
+        self.assertEqual(quote.await_count, 1)
 
 
 if __name__ == "__main__":
