@@ -77,9 +77,15 @@ Essentials:
   or trailing spaces, or surrounded by double quotes
 - **jwt_signing_algorithm**: JWT signing algorithm (default: ``ES256``). ``none`` and the
   symmetric HS256/HS384/HS512 family are always rejected; algorithm names are case-sensitive
-- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results. While empty,
-  the verifier does not issue signed tokens; deriving it from the verifier TLS certificate
-  Subject Alternative Name is planned
+- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results.
+  When empty, the issuer is derived from the verifier TLS certificate's Subject
+  Alternative Names: a URI SAN is used verbatim, otherwise the first
+  non-localhost DNS SAN becomes ``https://<host>:<https_port>``, and an IP SAN
+  (the last resort, including localhost) becomes ``https://<ip>:<https_port>``.
+  A verifier that can state neither a configured nor a derivable issuer refuses
+  to start; set ``jwt_issuer`` explicitly for production deployments and when
+  running behind a reverse proxy, to avoid pinning an issuer that rotates with
+  certificate renewal
 - **jwt_expiration_seconds**: Lifetime of signed attestation results in seconds (default:
   ``300``)
 - **measured_boot_policy_name**, **measured_boot_imports**, **measured_boot_evaluate**: measured boot policy settings
@@ -89,6 +95,33 @@ Essentials:
   **time_stamp_authority_url**, **time_stamp_authority_certs_path**, **persistent_store_format**,
   **persistent_store_encoding**, **transparency_log_sign_algo**, **signed_attributes**: durable attestation
 - **require_allow_list_signatures**: require signed allowlists (bool)
+
+JWKS ENDPOINT
+=============
+
+The verifier serves its public signing key(s) at
+``GET /.well-known/jwks.json`` in standard JWK Set format (RFC 7517). The
+endpoint is public (no client certificate required over TLS) and serves
+public key material only. The response carries ``Content-Type:
+application/jwk-set+json``, a hardcoded ``Cache-Control: max-age=300,
+public`` header, and ``Access-Control-Allow-Origin: *`` (public key
+material). Requests carrying an invalid ``Authorization`` header receive
+HTTP 401 on this endpoint, as on the other public GET routes.
+
+The cache header bounds stale-key acceptance at 5 minutes for relying
+parties that cache the response per RFC 9111 and refresh when they
+encounter an unknown ``kid``. A relying party that fetches the key set only
+once (the trustee KBS reads ``trusted_jwk_sets`` at startup and never
+re-fetches) retains a removed key until it restarts; key rotation requires
+notifying such consumers.
+
+Relying parties fetch the JWKS over HTTPS and must trust the verifier's
+TLS certificate. With the default generated CA (``tls_dir = generate``),
+import the CA certificate into the relying party's system trust store or
+point its TLS library at the CA file; common JWKS clients, including the
+trustee KBS, offer no configuration option for a custom CA. The configured
+URL must be the full ``/.well-known/jwks.json`` path; a bare issuer URL is
+not a valid key source.
 
 ENVIRONMENT
 ===========
