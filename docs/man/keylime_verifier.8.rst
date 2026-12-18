@@ -77,9 +77,24 @@ Essentials:
   or trailing spaces, or surrounded by double quotes
 - **jwt_signing_algorithm**: JWT signing algorithm (default: ``ES256``). ``none`` and the
   symmetric HS256/HS384/HS512 family are always rejected; algorithm names are case-sensitive
-- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results. While empty,
-  the verifier does not issue signed tokens; deriving it from the verifier TLS certificate
-  Subject Alternative Name is planned
+- **jwt_issuer**: Issuer URI for the ``iss`` claim of signed attestation results.
+  When empty, the issuer is derived at startup from the verifier TLS certificate's Subject
+  Alternative Names: a URI SAN is used verbatim (a URI SAN is explicit identity intent,
+  e.g. a SPIFFE ID), otherwise a usable DNS SAN becomes ``https://<host>:<https_port>``
+  (FQDNs preferred over short hostnames; the ``localhost`` domain is never used), and
+  an IP SAN is the last resort (unspecified and link-local addresses are skipped;
+  loopback addresses are never used as an issuer, including their IPv4-embedded spellings:
+  mapped, IPv4-compatible, and NAT64).
+  A certificate that yields no usable issuer does not stop the verifier while nothing
+  consumes signed results: startup proceeds with a warning, and signing is refused
+  until ``jwt_issuer`` is set (setting it takes effect only after a restart). A
+  certificate whose Subject Alternative Name extension cannot be parsed at all
+  (duplicate extension, an unsupported general-name type, malformed ASN.1) is a
+  certificate error, not a missing identity: startup aborts. A single-label hostname
+  (e.g. the system's short hostname) is still a usable issuer when no FQDN is present.
+  Set ``jwt_issuer`` explicitly for production deployments
+  and when running behind a reverse proxy, to avoid pinning an issuer that rotates with
+  certificate renewal
 - **jwt_expiration_seconds**: Lifetime of signed attestation results in seconds (default:
   ``300``)
 - **measured_boot_policy_name**, **measured_boot_imports**, **measured_boot_evaluate**: measured boot policy settings

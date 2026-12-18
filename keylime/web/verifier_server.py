@@ -3,6 +3,7 @@ import os
 import time
 from typing import List, Optional
 
+from cryptography import x509
 from sqlalchemy.exc import SQLAlchemyError
 
 from keylime import (
@@ -13,6 +14,7 @@ from keylime import (
     keylime_logging,
     push_agent_monitor,
     revocation_notifier,
+    web_util,
 )
 from keylime.authorization.provider import Action
 from keylime.common import states
@@ -67,15 +69,28 @@ class VerifierServer(Server):
         return config.get_config("verifier").get("verifier", option, fallback=default).strip('" ') or default
 
     def _init_jwt_signer(self) -> None:
-        """Resolve the JWT signing key and instantiate the signer.
+        """Resolve the JWT issuer and signing key, then instantiate the signer.
 
         This must run in the parent process before workers are forked: the
         signer is held as an instance attribute and inherited by the workers,
         so all of them sign with the same key (and the same kid) that the
         JWKS endpoint will serve. Resolving the key per worker instead would
-        give each one a different key on first boot. The issuer may remain
-        unset here; its resolution and fail-fast validation happen at
-        startup validation, and the signer refuses to sign without one.
+        give each one a different key on first boot.
+
+        The issuer is resolved and validated BEFORE the signing key:
+        configuration validation runs before anything that touches signing
+        state, so an invalid configured issuer aborts startup without
+        leaving a freshly generated key behind (a persisted key plus a later
+        algorithm change would wedge the next boot on an incompatible key
+        file). The JwtSigner constructor re-validates as defense in depth.
+
+        A certificate that yields no usable issuer does NOT abort startup
+        while nothing consumes signed results: a legacy CN-only certificate
+        must not break the v2 endpoints on upgrade. The verifier starts with
+        a warning instead, and sign() refuses to mint a token until an
+        issuer exists. When the endpoint that returns signed results ships,
+        a verifier with explicit signing configuration (jwt_signing_key
+        set) and no usable issuer must fail startup again.
         """
         # pylint: disable=import-outside-toplevel  # jwcrypto is only needed by the
         # verifier: importing it at module scope would make it a startup dependency
@@ -111,6 +126,35 @@ class VerifierServer(Server):
                 or None
             )
         issuer = self._verifier_option("jwt_issuer") or None
+        source: Optional[str] = None
+        if issuer is not None:
+            # Fatal, and before any signing state is touched: an invalid
+            # configured issuer is an operator error with a named fix in
+            # the same file, unlike an ambient certificate problem.
+            try:
+                jwt.validate_iss(issuer)
+            except jwt.JwtSigningError as e:
+                raise jwt.JwtSigningError(f"jwt_issuer in the [verifier] section is invalid: {e}") from e
+            source = "config"
+        else:
+            try:
+                issuer = self._derive_jwt_issuer()
+                source = "certificate SAN"
+            except jwt.JwtIssuerUnresolvableError as e:
+                # Warn-and-start: the certificate simply states no usable
+                # identity. Nothing consumes signed results yet, and a
+                # legacy CN-only certificate must not break the verifier
+                # (including the v2 endpoints) on upgrade. sign() refusing
+                # without an issuer is the enforcement point; when the
+                # endpoint that returns signed results lands, explicit
+                # signing configuration (jwt_signing_key set) without a
+                # usable issuer must fail startup again.
+                logger.warning(
+                    "JWT signing unavailable: %s -- the verifier continues without an issuer; "
+                    "signing is refused until jwt_issuer is set",
+                    e,
+                )
+                issuer = None
         raw_expiration = self._verifier_option("jwt_expiration_seconds", "")
         if raw_expiration and raw_expiration.strip():
             try:
@@ -136,7 +180,114 @@ class VerifierServer(Server):
         self.jwt_signer: jwt.JwtSigner = jwt.JwtSigner(
             signing_key, algorithm, issuer=issuer or None, expiration_seconds=expiration
         )
-        logger.info("JWT signing ready, algorithm=%s kid=%s", algorithm, self.jwt_signer.kid)
+        if self.jwt_signer.issuer:
+            logger.info("JWT signing ready, algorithm=%s kid=%s", algorithm, self.jwt_signer.kid)
+            logger.info("JWT issuer resolved: %s (source: %s)", self.jwt_signer.issuer, source)
+            if source == "certificate SAN" and self.jwt_signer.issuer.startswith("https://"):
+                # A single-label hostname (the zero-config shape: no
+                # FQDN, so the DNS tier had nothing longer to prefer)
+                # is a usable but weak identity -- the man page tells
+                # operators to set jwt_issuer for production. The log
+                # record carries that signal at the same visibility
+                # level as the ready lines, instead of implying full
+                # readiness. Configured issuers and URI SANs are
+                # deliberate choices and are not second-guessed here.
+                host = self.jwt_signer.issuer[len("https://") :].partition("/")[0].partition(":")[0]
+                if host and not host.startswith("[") and "." not in host:
+                    logger.warning(
+                        "JWT issuer %s uses a single-label hostname: relying parties off-host may not resolve it; "
+                        "set jwt_issuer in the [verifier] section for production deployments",
+                        self.jwt_signer.issuer,
+                    )
+        else:
+            logger.info(
+                "JWT signing unavailable (no issuer): the verifier runs unsigned; algorithm=%s kid=%s",
+                algorithm,
+                self.jwt_signer.kid,
+            )
+
+    def _derive_jwt_issuer(self) -> str:
+        """Derive the JWT issuer from the verifier's own TLS certificate.
+
+        Runs only when jwt_issuer is unset. The certificate FILE is the
+        one the HTTPS server loads in ``_setup()`` (which runs inside
+        ``Server.__init__`` before this), so it exists on disk by the
+        time this runs; the path is resolved with
+        ``web_util.get_tls_options`` only -- never ``init_tls_dir``,
+        which mutates CA state, prompts interactively, and would
+        regenerate a fresh certificate (rotating the issuer) when
+        files are missing. The certificate is parsed again from the
+        file here rather than taken from the TLS context: the context
+        retains no parsed certificate object. The two reads can
+        diverge if the file is replaced between the TLS load and this
+        one (certbot renewal, a rotated Kubernetes secret) -- the
+        issuer would then not match the certificate the server
+        presents; sharing one parsed snapshot between both consumers
+        is deliberately left to a later change, as it touches the
+        registrar-shared TLS setup. The file is read as public material: it
+        is root-owned in tls_dir, and certbot/Kubernetes publish
+        certificates as 0644 (possibly symlinked) files, so no permission
+        or symlink checks apply here. Only the first PEM block is read,
+        which is the leaf certificate by convention (fullchain.pem,
+        Kubernetes tls.crt).
+
+        A certificate that cannot be resolved, read or parsed raises
+        JwtSigningError and aborts startup: an attestation authority that
+        cannot even read its own certificate should not run. A
+        certificate that parses but yields no usable Subject Alternative
+        Name raises JwtIssuerUnresolvableError instead, which
+        ``_init_jwt_signer`` turns into a warning -- the verifier starts
+        unsigned.
+        """
+        # Same lazy-import rule as _init_jwt_signer: jwcrypto (pulled in
+        # by keylime.jwt) is a verifier-only dependency.
+        # pylint: disable=import-outside-toplevel
+        from keylime import jwt
+
+        try:
+            cert_path = web_util.get_tls_options("verifier")[0][0]
+        except Exception as e:  # get_tls_options touches config and the filesystem
+            raise jwt.JwtSigningError(
+                f"cannot derive the JWT issuer: could not resolve the verifier TLS certificate path: {e}; "
+                "set jwt_issuer in the [verifier] section"
+            ) from e
+        if not cert_path:
+            raise jwt.JwtSigningError(
+                "cannot derive the JWT issuer: no verifier TLS certificate is configured; "
+                "set jwt_issuer in the [verifier] section"
+            )
+
+        try:
+            with open(cert_path, "rb") as f:
+                certificate = x509.load_pem_x509_certificate(f.read())
+        except (OSError, ValueError) as e:
+            raise jwt.JwtSigningError(
+                f"cannot derive the JWT issuer: the verifier TLS certificate {cert_path} cannot be read "
+                f"or parsed: {e}; set jwt_issuer in the [verifier] section"
+            ) from e
+
+        port = self.https_port
+        if port is None:
+            raise jwt.JwtSigningError(
+                "cannot derive the JWT issuer: the verifier HTTPS port is not set; "
+                "set jwt_issuer in the [verifier] section"
+            )
+        try:
+            return jwt.derive_issuer(certificate, port)
+        except jwt.JwtSigningError:
+            # Both the warn class (JwtIssuerUnresolvableError: no usable
+            # SAN) and the fatal class (malformed SAN extension) pass
+            # through untouched; _init_jwt_signer decides which is which.
+            raise
+        except Exception as e:
+            # SAN-content parsing can raise beyond the exception types the
+            # derivation enumerates (duplicate extensions, exotic general
+            # names, malformed ASN.1): every one of them becomes the same
+            # actionable startup error instead of a raw traceback.
+            raise jwt.JwtSigningError(
+                f"cannot derive the JWT issuer: the verifier TLS certificate {cert_path} "
+                f"could not be processed: {e}; set jwt_issuer in the [verifier] section"
+            ) from e
 
     def _pre_fork(self) -> None:
         """Query agents from database before forking (only needed for PULL mode)."""
