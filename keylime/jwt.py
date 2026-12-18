@@ -11,9 +11,11 @@ as specified by enhancement-133 (EAT/EAR signed results). It owns:
 - the standard claims (``iss``, ``iat``, ``nbf``, ``exp``, ``jti``)
   and the ``kid`` header, derived as an RFC 7638 JWK thumbprint.
 
-The JWKS endpoint (SECENGSP-12709) and issuer resolution (SECENGSP-12719)
-are handled elsewhere; until an issuer is set, ``JwtSigner.sign()``
-refuses to produce tokens.
+The JWKS endpoint that publishes the public keys is a separate change.
+Issuer identity is resolved by the verifier at startup, either from the
+``jwt_issuer`` option or, when that is unset, derived from the verifier
+TLS certificate's Subject Alternative Names (see ``derive_issuer``); a
+signer constructed without an issuer refuses to sign.
 
 The signer is initialized by the ``keylime_verifier`` entrypoint
 (``keylime.cmd.verifier:main``) before workers are forked; the legacy
@@ -23,15 +25,20 @@ The signer is initialized by the ``keylime_verifier`` entrypoint
 import base64
 import errno
 import fcntl
+import ipaddress
 import json
 import os
+import re
+import socket
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from jwcrypto.common import JWException
 from jwcrypto.jwk import JWK
@@ -117,6 +124,21 @@ TOKEN_TYPE = "JWT"
 AUTOGEN_KEY_DIRNAME = "signing"
 AUTOGEN_KEY_FILENAME = "jwt_signing_key.pem"
 
+# DNS names never used for a derived issuer: an identity built on localhost
+# is no identity. A best-effort hygiene filter, not a security control --
+# bypassing it requires the same root access that sets jwt_issuer directly.
+# Covers the RFC 6761 special-use spellings: the localhost domain itself
+# and any name under it, plus the resolver's local aliases. The comparison
+# is case-insensitive and ignores a trailing dot (RFC 4343 DNS semantics).
+_LOCALHOST_EXACT_NAMES = frozenset({"localhost", "localhost.localdomain", "localhost4", "localhost6"})
+
+
+def _is_localhost_name(name: str) -> bool:
+    normalized = name.lower().rstrip(".")
+    if normalized in _LOCALHOST_EXACT_NAMES:
+        return True
+    return normalized.endswith(".localhost")
+
 
 class JwtSigningError(Exception):
     """Raised when JWT signing cannot be performed or configured."""
@@ -148,6 +170,17 @@ class JwtKeyIncompatibleError(JwtSigningError):
         self.kid = kid
 
 
+class JwtIssuerUnresolvableError(JwtSigningError):
+    """Raised when a certificate yields no usable issuer.
+
+    A subclass so the verifier can tell "the certificate simply has no
+    usable Subject Alternative Name" (start unsigned, warn) apart from
+    "the certificate cannot be read or parsed" (fatal): legacy CN-only
+    certificates must not stop the verifier while nothing consumes
+    signed results.
+    """
+
+
 def _validate_algorithm(algorithm: str) -> str:
     """Check the algorithm against the denylist and return it (stripped).
 
@@ -162,6 +195,100 @@ def _validate_algorithm(algorithm: str) -> str:
             f"JWT signing algorithm '{algorithm}' is not allowed: 'none' and symmetric (HS*) algorithms are denied"
         )
     return algorithm
+
+
+# RFC 3986: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+# RFC 1123 hostname, strictly: alphanumerics and hyphens per label (no
+# leading/trailing hyphen), labels joined by dots, no other characters.
+# One optional terminal dot is the absolute-FQDN spelling (RFC 1035) and
+# is accepted. Applied before interpolating a DNS SAN into
+# https://<host>:<port>, where any other character silently changes the
+# shape of the resulting URL.
+_HOSTNAME_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME_RE = re.compile(rf"{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*\.?")
+
+# Characters allowed inside a bracketed IPv6 literal (RFC 3986
+# IP-literal; the zone-id spelling carries percent-encoding).
+_IP_LITERAL_INNER_RE = re.compile(r"[0-9A-Fa-f:.%]+")
+
+
+def _validate_uri(value: str) -> None:
+    """Validate a colon-bearing issuer as an RFC 3986 URI.
+
+    Character-level checks -- ASCII only, no backslash, every ``%``
+    starting a complete escape triplet -- plus structural checks: a
+    nonempty scheme-specific part, ``[``/``]`` confined to a balanced
+    bracketed host inside the authority, and at most one ``@`` there.
+    Grammar-valid but questionable shapes are left to the operator:
+    ``file:///path`` legitimately has an empty authority, so none is
+    rejected here.
+    """
+    scheme, ssp = value.split(":", 1)
+    if _SCHEME_RE.fullmatch(scheme) is None:
+        raise JwtSigningError(f"JWT issuer {value!r} contains a colon but its scheme is not valid per RFC 3986")
+    if not ssp:
+        raise JwtSigningError(f"JWT issuer {value!r} is a bare scheme with nothing after the colon")
+    if not value.isascii():
+        raise JwtSigningError(
+            f"JWT issuer {value!r} is not a valid URI: RFC 3986 restricts URIs to US-ASCII characters"
+        )
+    if "\\" in value:
+        raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: backslash is not an RFC 3986 character")
+    bad_escape = re.search(r"%(?![0-9A-Fa-f][0-9A-Fa-f])", value)
+    if bad_escape is not None:
+        raise JwtSigningError(
+            f"JWT issuer {value!r} is not a valid URI: invalid percent-encoding at offset {bad_escape.start()}"
+        )
+    if "[" in value or "]" in value:
+        if not ssp.startswith("//"):
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: brackets require an authority component")
+        authority = ssp[2:]
+        for separator in ("/", "?", "#"):
+            authority = authority.split(separator, 1)[0]
+        if "[" not in authority or "]" not in authority:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: brackets outside the authority's host")
+        open_idx = authority.index("[")
+        close_idx = authority.index("]")
+        if authority.count("[") != 1 or authority.count("]") != 1 or close_idx < open_idx:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: unbalanced brackets in the host")
+        if not _IP_LITERAL_INNER_RE.fullmatch(authority[open_idx + 1 : close_idx]):
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: the bracketed host is not an IP literal")
+        host = authority.rsplit("@", 1)[-1]
+        if not (host.startswith("[") and "]" in host):
+            raise JwtSigningError(
+                f"JWT issuer {value!r} is not a valid URI: brackets must delimit the host, not the userinfo"
+            )
+    elif ssp.startswith("//"):
+        authority = ssp[2:]
+        for separator in ("/", "?", "#"):
+            authority = authority.split(separator, 1)[0]
+        if authority.count("@") > 1:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: multiple '@' in the authority")
+
+
+def validate_iss(value: str) -> None:
+    """Reject issuer values that cannot appear in an ``iss`` claim.
+
+    Control characters (C0/C1, including DEL), whitespace and empty
+    values are rejected, and a colon-bearing value must be a valid URI
+    per RFC 7519 StringOrURI: an RFC 3986 scheme, ASCII-only
+    characters, valid percent-encoding, and gen-delim placement
+    (brackets only in a bracketed host, a single ``@`` in the
+    authority). Colon-free values stay valid: StringOrURI allows any
+    string without a colon. This is the one rule every issuer path
+    goes through, whether the value came from configuration or from a
+    certificate SAN.
+    """
+    if not value:
+        raise JwtSigningError("JWT issuer must not be empty")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or c.isspace() for c in value):
+        raise JwtSigningError(
+            f"JWT issuer is not a valid StringOrURI (contains control characters or whitespace): {value!r}"
+        )
+    if ":" in value:
+        _validate_uri(value)
 
 
 def _check_asymmetric(jwk: JWK) -> None:
@@ -261,90 +388,196 @@ def _probe_sign(jwk: JWK, algorithm: str) -> None:
         ) from e
 
 
-def _prepare_key_dir(key_dir: str) -> None:
-    """Ensure the signing-key directory exists with mode 0700, owned by us,
-    and recorded durably in its parent.
+# The umask is process-global, so a pinned umask must never overlap
+# another umask-sensitive operation in the same process: without the
+# lock, two concurrent creators would each "restore" the other's pinned
+# value and leave the process umask permanently tightened (a
+# thread-race only; per-process pre-fork startup cannot race itself).
+_UMASK_LOCK = threading.Lock()
 
-    A freshly created directory is chmod-ed explicitly so the mode does
-    not depend on the process umask. A pre-existing directory is validated
-    for owner and mode BEFORE any repair: the group/world policy applies
-    to the directory as it was found, so repairing first would launder a
-    group-accessible stranded directory into acceptance. The directory
-    must also be owned by the verifier's effective user (mode alone gives
-    false assurance: another owner can replace the stored key and the
-    lock file regardless of who can read them). A directory with no owner
-    permissions at all -- mode 000, a crash between creation and the
-    chmod, or a umask-0777 creator -- is repaired via that ownership,
-    after passing the policy checks; a deliberately restricted directory
-    that keeps any owner bit is left alone. The parent directory is
-    synced on EVERY path, not just after creation: a creator that died
-    before its own sync leaves the entry's durability unproven, and the
-    next start must not treat directory existence as proof of it.
+
+def _mkdir_pinned(path: str) -> None:
+    """Create one directory with an exact mode, immune to the umask.
+
+    ``mkdir`` applies ``mode & ~umask``; pinning the umask around the
+    call makes the mode exact by mechanism. Always call under
+    ``_UMASK_LOCK`` -- the save/restore pair must not interleave with
+    another.
     """
-    if os.path.isdir(key_dir):
-        try:
-            dir_stat = os.stat(key_dir)
-            mode = stat.S_IMODE(dir_stat.st_mode)
-        except OSError as e:
-            raise JwtKeyError(f"cannot inspect JWT signing key directory {key_dir}: {e}") from e
-        if dir_stat.st_uid != os.geteuid():
-            raise JwtKeyError(
-                f"JWT signing key directory {key_dir} is owned by uid {dir_stat.st_uid} but the verifier runs as "
-                f"uid {os.geteuid()}; its owner can replace the stored key and lock file, so the verifier must "
-                f"own the directory. Run: chown {os.geteuid()} {key_dir}"
-            )
-        # The group/world check runs on the mode as found: repairing a
-        # stranded directory first would silently wipe the very group bits
-        # it is rejected for.
-        if mode & 0o077:
-            raise JwtKeyError(
-                f"JWT signing key directory {key_dir} must not be group/world accessible (mode {mode:o}); "
-                f"run: chmod 700 {key_dir}"
-            )
-        if not mode & 0o700:
-            # Owner bits entirely absent is the stranded-creation case (a
-            # umask-0777 crash between the mkdir and the chmod) -- the
-            # group and world bits were already rejected above, so this
-            # branch is exactly mode 000. A deliberately restricted
-            # directory that keeps ANY owner bit never gets here: its
-            # persist fails with the usual clear error instead.
-            try:
-                os.chmod(key_dir, 0o700)
-            except OSError as e:
-                raise JwtKeyError(
-                    f"cannot restore owner permissions on JWT signing key directory {key_dir}: {e}"
-                ) from e
-    else:
-        try:
-            os.makedirs(key_dir, mode=0o700, exist_ok=True)
-        except OSError as e:
-            raise JwtKeyError(f"cannot create JWT signing key directory {key_dir}: {e}") from e
-        try:
-            os.chmod(key_dir, 0o700)
-        except OSError as e:
-            raise JwtKeyError(f"cannot set permissions on JWT signing key directory {key_dir}: {e}") from e
-    # Sync the parent so the directory entry itself is durable, on every
-    # path: the rename sync in _persist_key covers the key INSIDE this
-    # directory, not the entry of the directory in its parent. Running on
-    # every path also retries a creator's sync when it died before its
-    # own -- directory existence alone proves nothing about durability.
-    # Filesystems without directory fsync support (ENOTSUP/EINVAL) only
-    # warn. Nothing has been written into the directory yet at this point,
-    # so a real I/O error is a safe, retryable startup failure.
+    old_umask = os.umask(0o077)
     try:
-        parent_fd = os.open(os.path.dirname(key_dir) or ".", os.O_RDONLY)
+        os.mkdir(path, 0o700)
+    finally:
+        os.umask(old_umask)
+
+
+def _fsync_parent(parent: str, created: str) -> None:
+    """Sync ``parent`` so the entry of ``created`` inside it is durable.
+
+    Filesystems without directory fsync support (ENOTSUP/EINVAL) only
+    warn. Callers run this before anything is written into the created
+    entry, so a real I/O error is a safe, retryable startup failure.
+    """
+    try:
+        parent_fd = os.open(parent, os.O_RDONLY)
         try:
             os.fsync(parent_fd)
         finally:
             os.close(parent_fd)
     except OSError as e:
         if e.errno in (errno.ENOTSUP, errno.EINVAL):
-            logger.warning("could not fsync the parent of JWT signing key directory %s: %s", key_dir, e)
+            logger.warning("could not fsync %s (parent of %s): %s", parent, created, e)
         else:
             raise JwtKeyError(
-                f"cannot sync the parent of the JWT signing key directory {key_dir} ({e}). Nothing was written "
-                f"into the directory yet; restore storage health and restart to retry."
+                f"cannot sync {parent} (parent of {created}) ({e}). Nothing was written "
+                "into it yet; restore storage health and restart to retry."
             ) from e
+
+
+def _create_missing_path_components(path: str) -> None:
+    """Create the missing directories along ``path`` (a directory path).
+
+    Each created component gets mode 0700 by mechanism -- ``mkdir``
+    under a pinned umask -- and its entry is fsynced in its parent, the
+    same durability rule the signing directory itself follows, so a
+    crash cannot silently lose the working directory tree. Components
+    that already exist are left untouched: their mode is not tightened
+    and symlinks are followed, because the working directory may be a
+    legitimate symlinked mount, and an existing directory may hold
+    other content under a looser policy.
+    """
+    missing = []
+    current = path
+    while current and not os.path.lexists(current):
+        missing.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    if not missing:
+        return
+    with _UMASK_LOCK:
+        for component in reversed(missing):
+            try:
+                _mkdir_pinned(component)
+            except FileExistsError:
+                # A concurrent process created this component while we
+                # walked the path. Accept it if it is a directory; the
+                # signing-directory validation checks the final path.
+                if not os.path.isdir(component):
+                    raise
+            except OSError as e:
+                raise JwtKeyError(f"cannot create working directory component {component}: {e}") from e
+            _fsync_parent(os.path.dirname(component) or ".", component)
+
+
+def _validate_existing_key_dir(key_dir: str, dir_stat: os.stat_result) -> None:
+    """Validate a pre-existing signing-key directory for owner and mode.
+
+    Runs BEFORE any repair: the group/world policy applies to the
+    directory as it was found, so repairing first would launder a
+    group-accessible stranded directory into acceptance.
+    """
+    if dir_stat.st_uid != os.geteuid():
+        raise JwtKeyError(
+            f"JWT signing key directory {key_dir} is owned by uid {dir_stat.st_uid} but the verifier runs as "
+            f"uid {os.geteuid()}; its owner can replace the stored key and lock file, so the verifier must "
+            f"own the directory. Run: chown {os.geteuid()} {key_dir}"
+        )
+    mode = stat.S_IMODE(dir_stat.st_mode)
+    # The group/world check runs on the mode as found: repairing a
+    # stranded directory first would silently wipe the very group bits
+    # it is rejected for.
+    if mode & 0o077:
+        raise JwtKeyError(
+            f"JWT signing key directory {key_dir} must not be group/world accessible (mode {mode:o}); "
+            f"run: chmod 700 {key_dir}"
+        )
+    if not mode & 0o700:
+        # Owner bits entirely absent is the stranded-creation case (a
+        # umask-0777 creator, or a crash in an older release between
+        # its mkdir and chmod) -- the group and world bits were already
+        # rejected above, so this branch is exactly mode 000. A
+        # deliberately restricted directory that keeps ANY owner bit
+        # never gets here: its persist fails with the usual clear error
+        # instead.
+        try:
+            os.chmod(key_dir, 0o700)
+        except OSError as e:
+            raise JwtKeyError(f"cannot restore owner permissions on JWT signing key directory {key_dir}: {e}") from e
+
+
+def _prepare_key_dir(key_dir: str) -> None:
+    """Ensure the signing-key directory exists with mode 0700, owned by us,
+    and recorded durably in its parent.
+
+    Creation is a single atomic ``mkdir`` at the final path under a
+    pinned umask (0o077), so the mode is 0700 by mechanism: there is no
+    chmod window and no temporary directory. The umask pinning is
+    load-bearing -- the mode argument of ``mkdir`` is modified by the
+    process umask -- and must not be removed by a future cleanup. A
+    path that exists but is not a directory (a symlink or a file) is
+    rejected: ``os.path.isdir`` would follow a symlink and silently
+    accept unknown state. When two processes race to create the
+    directory, the loser's ``mkdir`` fails with EEXIST and validates
+    the winner's directory instead of clobbering it -- ``rename``
+    silently replaces an existing empty directory, which is the race
+    that motivated this design. Missing parent components (a working
+    directory that does not exist yet) are created per-component with
+    the same mode and durability rules. A pre-existing directory is
+    validated for owner and mode BEFORE any repair. A directory with
+    no owner permissions at all -- mode 000, a crash between the
+    creation and the chmod, or a umask-0777 creator -- is repaired via
+    that ownership, after passing the policy checks; a deliberately
+    restricted directory that keeps any owner bit is left alone. The
+    parent directory is synced on EVERY path, not just after creation:
+    a creator that died before its own sync leaves the entry's
+    durability unproven, and the next start must not treat directory
+    existence as proof of it.
+    """
+    try:
+        dir_stat = os.lstat(key_dir)
+    except FileNotFoundError:
+        dir_stat = None
+    except OSError as e:
+        raise JwtKeyError(f"cannot inspect JWT signing key directory {key_dir}: {e}") from e
+
+    if dir_stat is not None:
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            raise JwtKeyError(
+                f"JWT signing key directory path {key_dir} exists but is not a directory "
+                f"(mode {stat.S_IMODE(dir_stat.st_mode):o}); remove it or point the working directory elsewhere"
+            )
+        _validate_existing_key_dir(key_dir, dir_stat)
+    else:
+        parent = os.path.dirname(key_dir) or "."
+        _create_missing_path_components(parent)
+        with _UMASK_LOCK:
+            try:
+                _mkdir_pinned(key_dir)
+            except FileExistsError:
+                # Lost a creation race: the winner published the
+                # directory while we prepared the parent. Validate the
+                # winner's directory exactly like a pre-existing one.
+                try:
+                    race_stat = os.lstat(key_dir)
+                except OSError as e:
+                    raise JwtKeyError(f"cannot inspect JWT signing key directory {key_dir}: {e}") from e
+                if not stat.S_ISDIR(race_stat.st_mode):
+                    raise JwtKeyError(
+                        f"JWT signing key directory path {key_dir} exists but is not a directory "
+                        f"(mode {stat.S_IMODE(race_stat.st_mode):o}); remove it or point the working "
+                        "directory elsewhere"
+                    ) from None
+                _validate_existing_key_dir(key_dir, race_stat)
+            except OSError as e:
+                raise JwtKeyError(f"cannot create JWT signing key directory {key_dir}: {e}") from e
+    # Sync the parent so the directory entry itself is durable, on every
+    # path: the rename sync in _persist_key covers the key INSIDE this
+    # directory, not the entry of the directory in its parent. Running on
+    # every path also retries a creator's sync when it died before its
+    # own -- directory existence alone proves nothing about durability.
+    _fsync_parent(os.path.dirname(key_dir) or ".", key_dir)
 
 
 def _remove_temp_key_file(path: str) -> None:
@@ -442,7 +675,7 @@ def _set_kid(jwk: JWK) -> JWK:
 
     The thumbprint is a pure function of the public key, so it is stable
     across re-provisioning of the same key material. The JWKS endpoint
-    (SECENGSP-12709) derives its kids with the same library call.
+    derives its kids with the same library call.
     """
     jwk["kid"] = jwk.thumbprint()
     return jwk
@@ -588,6 +821,133 @@ def generate_signing_key(algorithm: str = "ES256", persist_path: Optional[str] =
         _persist_key(jwk, persist_path)
         logger.info("generated new JWT signing key %s, kid=%s", persist_path, jwk.get("kid"))
     return jwk
+
+
+def derive_issuer(certificate: x509.Certificate, port: int) -> str:
+    """Derive the JWT issuer from a certificate's Subject Alternative Names.
+
+    URI SANs win over DNS SANs and are used verbatim (a URI SAN is an
+    explicit identity intent, e.g. a SPIFFE ID, and is not a hostname
+    -- localhost filtering does not apply to it, the same way it does
+    not apply to an explicit ``jwt_issuer``). Otherwise a usable DNS
+    SAN becomes ``https://<host>:<port>``: multi-label names (FQDNs)
+    are preferred over single-label hostnames, because keylime's own
+    CA sorts DNS SANs alphabetically and a short hostname always sorts
+    before its own FQDN. Names under the RFC 6761 localhost domain
+    (localhost itself, localhost.localdomain, localhost4/6, anything
+    ending in ``.localhost``) are skipped, as are IPv4 spellings that
+    ``inet_aton`` accepts inside a DNS label (``192.168.1.10``,
+    ``127.1``, ``2130706433``): an address belongs to the IP tier
+    below, with its own ordering. IP SANs are the last resort: a
+    non-loopback IP SAN becomes ``https://<ip>:<port>`` (bracketed for
+    IPv6). Unspecified (``0.0.0.0``, ``::``) and link-local
+    (``169.254/16``, ``fe80::/10``) addresses are skipped -- they are
+    not identities anyone off-host or off-link can act on -- and a
+    loopback IP is used only when no other SAN of any kind is usable,
+    so CI and test environments with loopback-only certificates keep
+    a working issuer. When nothing usable is found, JwtSigningError is
+    raised with a remediation naming ``jwt_issuer``.
+    """
+    try:
+        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound as e:
+        raise JwtIssuerUnresolvableError(
+            "cannot derive the JWT issuer: the verifier TLS certificate carries no "
+            "Subject Alternative Name extension; set jwt_issuer in the [verifier] section"
+        ) from e
+    except (x509.DuplicateExtension, ValueError) as e:
+        # A malformed certificate (duplicate SAN extension, unparsable
+        # contents) must surface as the documented error type, not as a
+        # raw cryptography exception.
+        raise JwtSigningError(
+            "cannot derive the JWT issuer: the verifier TLS certificate's Subject Alternative Name "
+            f"extension is unreadable: {e}; set jwt_issuer in the [verifier] section"
+        ) from e
+
+    for uri in san.get_values_for_type(x509.UniformResourceIdentifier):
+        # RFC 5280 requires a URI SAN to have a scheme; validate_iss also
+        # accepts colon-free strings for explicit jwt_issuer settings
+        # (RFC 7519 StringOrURI allows them), so the scheme requirement
+        # is enforced here, not there. A URI SAN without a colon is not a
+        # valid candidate: it is skipped, not fatal.
+        try:
+            validate_iss(uri)
+        except JwtSigningError:
+            continue
+        if ":" not in uri:
+            continue
+        return uri
+
+    # A DNS SAN is a hostname, and it is interpolated into
+    # https://<host>:<port>. The entry is validated AS A HOSTNAME before
+    # interpolation, not just as a StringOrURI: values like
+    # 'verifier.example/path' pass every character-level check and
+    # produce a URL whose authority has no port. One rule per label:
+    # RFC 1123 alphanumerics and hyphen (no leading/trailing hyphen),
+    # labels joined by dots, one optional terminal dot, no other
+    # characters.
+    #
+    # An entry that fails any check is SKIPPED, not fatal: a
+    # certificate can carry a mix of unusable and usable SANs
+    # (keylime's own CA emits the build hostname alongside a
+    # loopback IP), and one bad entry must not block the IP fallback
+    # below. The error only fires when no SAN of any kind is usable.
+    dns_candidates = []
+    for dns in san.get_values_for_type(x509.DNSName):
+        if _is_localhost_name(dns):
+            continue
+        try:
+            socket.inet_aton(dns)
+            # An IPv4 address in a DNS label -- dotted-quad or an
+            # inet_aton-lenient spelling like 127.1 -- is not a
+            # hostname; the IP tier below owns address ordering.
+            continue
+        except OSError:
+            pass
+        if _HOSTNAME_RE.fullmatch(dns) is None:
+            continue
+        dns_candidates.append(dns)
+    if dns_candidates:
+        # FQDNs first, certificate order within each class: keylime's
+        # own CA sorts DNS names alphabetically and a short hostname is
+        # always a prefix of its FQDN, so "first usable entry" alone
+        # would pick the short name over the name relying parties can
+        # actually resolve.
+        multi_label = [d for d in dns_candidates if d.rstrip(".").count(".") >= 1]
+        chosen = multi_label[0] if multi_label else dns_candidates[0]
+        return f"https://{chosen}:{port}"
+
+    loopback_fallback = None
+    for ip_san in san.get_values_for_type(x509.IPAddress):
+        if isinstance(ip_san, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            # A network SAN (e.g. 192.0.2.0/24) is not an individual
+            # address and cannot become a URL authority. Skip it.
+            continue
+        if ip_san.is_unspecified:
+            # 0.0.0.0 / :: -- no identity at all.
+            continue
+        if ip_san.is_link_local:
+            # 169.254/16, fe80::/10 -- on-link only, and an IPv6
+            # link-local URL without a zone ID is not even
+            # dereferenceable. Not an identity.
+            continue
+        formatted = f"https://[{ip_san}]:{port}" if ip_san.version == 6 else f"https://{ip_san}:{port}"
+        if not ip_san.is_loopback:
+            return formatted
+        if loopback_fallback is None:
+            loopback_fallback = formatted
+    if loopback_fallback is not None:
+        # Last resort, behind every usable SAN of every tier: CI and
+        # test environments commonly run IP-only certificates whose
+        # only addresses are loopback.
+        return loopback_fallback
+
+    raise JwtIssuerUnresolvableError(
+        "cannot derive the JWT issuer: no usable Subject Alternative Name was found on the "
+        "verifier TLS certificate (a URI SAN, a non-localhost DNS SAN that is a valid hostname, "
+        "or a non-loopback IP SAN); set jwt_issuer in the [verifier] section, or provide a certificate "
+        "with a usable Subject Alternative Name"
+    )
 
 
 @contextmanager
@@ -763,11 +1123,13 @@ class JwtSigner:
     The signer owns the standard claims and the full protected header:
     caller-supplied ``iss``/``iat``/``nbf``/``exp``/``jti`` values are
     overwritten, and no caller-supplied header material is honored.
-    ``sign()`` refuses to produce tokens until an issuer is set (issuer
-    resolution is SECENGSP-12719's job). The signer keeps its own key,
-    rebuilt from the caller's parameters at construction, so later
-    changes to the caller-side JWK object cannot move the signer to
-    another key or kid.
+    ``sign()`` refuses to produce tokens until an issuer is set; the
+    issuer is fixed at construction -- the verifier resolves it at
+    startup, from configuration or the TLS certificate's Subject
+    Alternative Names -- and there is deliberately no setter. The
+    signer keeps its own key, rebuilt from the caller's parameters at
+    construction, so later changes to the caller-side JWK object
+    cannot move the signer to another key or kid.
     """
 
     def __init__(
@@ -813,6 +1175,11 @@ class JwtSigner:
 
         self._key = signing_key
         self._algorithm = algorithm
+        if issuer is not None:
+            # Defense in depth: the verifier validates the issuer before
+            # any signing state is touched; this is the final gate every
+            # issuer passes through, whichever path produced it.
+            validate_iss(issuer)
         self._issuer = issuer
         self._expiration_seconds = expiration_seconds
 
@@ -823,10 +1190,6 @@ class JwtSigner:
     @property
     def issuer(self) -> Optional[str]:
         return self._issuer
-
-    @issuer.setter
-    def issuer(self, value: str) -> None:
-        self._issuer = value
 
     @property
     def kid(self) -> Optional[str]:
