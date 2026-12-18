@@ -3,7 +3,12 @@
 import base64
 import hashlib
 import unittest
-from test.tpm_quote_forge import make_ak, make_quote
+
+try:
+    from test.tpm_quote_forge import make_ak, make_quote
+except ModuleNotFoundError:
+    from tpm_quote_forge import make_ak, make_quote  # type: ignore[import-not-found]  # pylint: disable=import-error
+
 from unittest.mock import patch
 
 from keylime.common.algorithms import Hash
