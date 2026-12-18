@@ -1,6 +1,7 @@
 import base64
 import datetime
 import errno
+import ipaddress
 import json
 import os
 import shutil
@@ -9,7 +10,8 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Literal, Tuple
+from types import SimpleNamespace
+from typing import Any, Literal, Tuple, cast
 from unittest.mock import patch
 
 from cryptography import x509
@@ -23,13 +25,16 @@ from jwcrypto.jws import JWS
 
 from keylime.jwt import (
     DEFAULT_EXPIRATION_SECONDS,
+    JwtIssuerUnresolvableError,
     JwtKeyError,
     JwtKeyIncompatibleError,
     JwtSigner,
     JwtSigningError,
+    derive_issuer,
     generate_signing_key,
     load_signing_key,
     resolve_signing_key,
+    validate_iss,
 )
 
 
@@ -267,11 +272,18 @@ class JwtSignerTest(unittest.TestCase):
         with self.assertRaises(JwtSigningError):
             signer.sign({})
 
-    def test_issuer_settable_after_construction(self):
+    def test_issuer_fixed_at_construction(self):
+        # There is deliberately no issuer setter: the issuer is resolved
+        # once at startup (from jwt_issuer or the certificate SANs) and
+        # validated there, so nothing downstream can sign with an issuer
+        # that bypassed validation. setattr keeps the assignment dynamic:
+        # a direct attribute write is a static type error against the
+        # read-only property.
         signer = self._signer()
-        signer.issuer = "https://other.example.com"
+        with self.assertRaises(AttributeError):
+            setattr(signer, "issuer", "https://other.example.com")
         claims = decode_segment(signer.sign({}).split(".")[1])
-        self.assertEqual(claims["iss"], "https://other.example.com")
+        self.assertEqual(claims["iss"], signer.issuer)
 
     # --- denylist (AC2) ---
 
@@ -1283,6 +1295,621 @@ class JwtKeyLifecycleTest(unittest.TestCase):
         with self.assertRaises(JwtKeyError) as ctx:
             resolve_signing_key(None, None, "ES256", os.path.join(signing_dir, "jwt_signing_key.pem"))
         self.assertIn("lock file", str(ctx.exception))
+
+
+class DeriveIssuerTest(unittest.TestCase):
+    """Issuer derivation from certificate SANs (URI over DNS over IP,
+    localhost and unusable addresses -- loopback included -- filtered
+    per tier, fail-closed with a jwt_issuer remediation)."""
+
+    @staticmethod
+    def _cert(dns_names=(), uri_names=(), ip_addresses=()):
+        """Build a self-signed certificate with the given SAN lists."""
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "issuer-test")])
+        san = x509.SubjectAlternativeName(
+            [x509.DNSName(d) for d in dns_names]
+            + [x509.UniformResourceIdentifier(u) for u in uri_names]
+            + [x509.IPAddress(ipaddress.ip_network(a) if "/" in a else ipaddress.ip_address(a)) for a in ip_addresses]
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(san, critical=False)
+            .sign(key, hashes.SHA256())
+        )
+
+    def test_port_out_of_range_rejected(self):
+        # The port is interpolated into the issuer URL; values outside
+        # the TCP port range (and bools, which are ints by subclassing)
+        # produce a URL no relying party can resolve to this verifier.
+        # The error names the port option, not only jwt_issuer: a bad
+        # port is fixed in the [verifier] section regardless of which
+        # issuer path is in use. Non-int values are part of the contract
+        # under test, so the sequence is typed loosely on purpose.
+        bad_ports: Tuple[Any, ...] = (-1, 0, 65536, True, "8881", None)
+        for port in bad_ports:
+            with self.subTest(port=port):
+                with self.assertRaises(JwtSigningError) as ctx:
+                    derive_issuer(self._cert(dns_names=["verifier.example.com"]), port)
+                self.assertIn("port", str(ctx.exception))
+        # Boundary values are accepted.
+        self.assertEqual(
+            derive_issuer(self._cert(dns_names=["verifier.example.com"]), 1),
+            "https://verifier.example.com:1",
+        )
+        self.assertEqual(
+            derive_issuer(self._cert(dns_names=["verifier.example.com"]), 65535),
+            "https://verifier.example.com:65535",
+        )
+
+    def test_uri_san_used_verbatim(self):
+        self.assertEqual(
+            derive_issuer(self._cert(uri_names=["spiffe://cluster/ns/default/sa/verifier"]), 8881),
+            "spiffe://cluster/ns/default/sa/verifier",
+        )
+
+    def test_uri_san_deliberately_exempt_from_localhost_filter(self):
+        # A URI SAN is explicit identity intent (e.g. a SPIFFE ID), not a
+        # hostname, so the localhost filter does not apply to this tier --
+        # the same way an explicit jwt_issuer naming localhost is the
+        # operator's stated intent.
+        issuer = derive_issuer(self._cert(uri_names=["https://localhost:8881"]), 8881)
+        self.assertEqual(issuer, "https://localhost:8881")
+
+    def test_dns_san_becomes_https_url_with_port(self):
+        self.assertEqual(
+            derive_issuer(self._cert(dns_names=["verifier.example.com"]), 8881),
+            "https://verifier.example.com:8881",
+        )
+
+    def test_uri_san_wins_over_dns(self):
+        cert = self._cert(dns_names=["verifier.example.com"], uri_names=["spiffe://example.org/verifier"])
+        self.assertEqual(derive_issuer(cert, 8881), "spiffe://example.org/verifier")
+
+    def test_localhost_only_sans_rejected(self):
+        for names in [("localhost",), ("localhost.localdomain",), ("localhost4",), ("localhost6",), ("x.localhost",)]:
+            with self.subTest(names=names):
+                # The unresolvable subclass: this is the warn-and-start
+                # class for the verifier, not a fatal cert error.
+                with self.assertRaises(JwtIssuerUnresolvableError) as ctx:
+                    derive_issuer(self._cert(dns_names=names), 8881)
+                self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_localhost_variants_skipped_usable_name_wins(self):
+        # RFC 6761: the localhost domain and names under it are never
+        # identities; the resolver's local aliases are filtered the same
+        # way. Case and a trailing dot do not matter (RFC 4343).
+        cert = self._cert(
+            dns_names=[
+                "localhost",
+                "LocalHost.LocalDomain",
+                "x.localhost",
+                "localhost4.",
+                "keylime.example.com",
+            ]
+        )
+        self.assertEqual(derive_issuer(cert, 8881), "https://keylime.example.com:8881")
+
+    def test_fqdn_preferred_over_short_hostname(self):
+        # keylime's own CA sorts DNS SANs alphabetically, and a short
+        # hostname is always a prefix of its FQDN, so the short name
+        # sorts first. Multi-label names must win regardless of order.
+        for names in (
+            ("verifier", "verifier.example.com"),
+            ("verifier.example.com", "verifier"),
+        ):
+            with self.subTest(names=names):
+                cert = self._cert(dns_names=names)
+                self.assertEqual(derive_issuer(cert, 8881), "https://verifier.example.com:8881")
+
+    def test_short_hostname_used_when_no_fqdn(self):
+        cert = self._cert(dns_names=["localhost", "keylime"])
+        self.assertEqual(derive_issuer(cert, 8881), "https://keylime:8881")
+
+    def test_first_non_localhost_dns_wins(self):
+        cert = self._cert(dns_names=["localhost", "keylime.local"])
+        self.assertEqual(derive_issuer(cert, 8881), "https://keylime.local:8881")
+
+    def test_missing_san_extension_rejected(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "issuer-test")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        with self.assertRaises(JwtIssuerUnresolvableError) as ctx:
+            derive_issuer(cert, 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_malformed_san_extension_raises_signing_error(self):
+        # A duplicate SAN extension must surface as JwtSigningError with
+        # the jwt_issuer remediation, not as a raw cryptography
+        # exception: direct callers of derive_issuer get the documented
+        # error type. cast: the stub only needs the one attribute
+        # derive_issuer reads, not a full Certificate.
+        cert = cast(
+            x509.Certificate,
+            SimpleNamespace(
+                extensions=SimpleNamespace(
+                    get_extension_for_class=lambda _: (_ for _ in ()).throw(
+                        x509.DuplicateExtension(
+                            "duplicate subject alternative name extension", x509.ObjectIdentifier("2.5.29.17")
+                        )
+                    )
+                )
+            ),
+        )
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(cert, 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+        # NOT the unresolvable subclass: a malformed extension is a
+        # fatal certificate error, not the warn-and-start class.
+        self.assertNotIsInstance(ctx.exception, JwtIssuerUnresolvableError)
+
+    def test_empty_san_lists_rejected(self):
+        # An SAN extension whose lists are all empty fails closed with the
+        # jwt_issuer remediation. Newer cryptography refuses to build
+        # SubjectAlternativeName([]), so the shape is exercised through a
+        # stub -- version-independent, no library version is consulted.
+        # cast: the stub only needs the attributes derive_issuer reads,
+        # not a full Certificate.
+        empty_san = SimpleNamespace(
+            get_values_for_type=lambda _: [],
+        )
+        cert = cast(
+            x509.Certificate,
+            SimpleNamespace(
+                extensions=SimpleNamespace(get_extension_for_class=lambda _: SimpleNamespace(value=empty_san))
+            ),
+        )
+        with self.assertRaises(JwtIssuerUnresolvableError) as ctx:
+            derive_issuer(cert, 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_unsupported_general_name_type_is_fatal_not_skipped(self):
+        # A general name type the library cannot parse (x400Address,
+        # EDIPartyName) fails the WHOLE extension parse, even when
+        # usable DNS names exist: this is the fatal class (plain
+        # JwtSigningError, the verifier refuses to start), unlike a
+        # bad DNS entry which is skipped. Exercised through a stub
+        # because cryptography refuses to build such a certificate.
+        def _raise_unsupported(_cls):
+            raise x509.UnsupportedGeneralNameType("x400Address is not supported", 3)
+
+        cert = cast(
+            x509.Certificate,
+            SimpleNamespace(extensions=SimpleNamespace(get_extension_for_class=_raise_unsupported)),
+        )
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(cert, 8881)
+        self.assertNotIsInstance(ctx.exception, JwtIssuerUnresolvableError)
+        self.assertIn("unreadable", str(ctx.exception))
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_ipv6_literal_dns_entry_skipped(self):
+        # A DNS SAN carrying an IPv6 literal cannot build a valid URL
+        # without brackets; the entry is skipped and the next usable name
+        # wins (here: none, so the derivation fails closed).
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(dns_names=["2001:db8::1"]), 8881)
+        self.assertEqual(
+            derive_issuer(self._cert(dns_names=["2001:db8::1", "keylime.local"]), 8881),
+            "https://keylime.local:8881",
+        )
+
+    def test_dns_ipv4_literal_skipped(self):
+        # An IPv4 literal in a DNS SAN is an address, not a hostname: it
+        # is skipped here and belongs to the IP tier's ordering below.
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(dns_names=["192.168.1.10"]), 8881)
+        issuer = derive_issuer(self._cert(dns_names=["192.168.1.10", "keylime.example.com"]), 8881)
+        self.assertEqual(issuer, "https://keylime.example.com:8881")
+
+    def test_dns_inet_aton_lenient_loopback_spelling_skipped(self):
+        # '127.1' and '2130706433' are not parseable by ipaddress but
+        # inet_aton maps both to 127.0.0.1; they are loopback addresses
+        # in disguise and must not become issuers from the DNS tier.
+        for name in ("127.1", "2130706433"):
+            with self.subTest(name=name):
+                with self.assertRaises(JwtSigningError):
+                    derive_issuer(self._cert(dns_names=[name]), 8881)
+                issuer = derive_issuer(self._cert(dns_names=[name, "keylime.example.com"]), 8881)
+                self.assertEqual(issuer, "https://keylime.example.com:8881")
+
+    def test_dns_trailing_dot_ip_spelling_skipped(self):
+        # '127.0.0.1.' carries a trailing root-zone dot that the address
+        # check must not be confused by: it is a loopback address in a
+        # DNS label, skipped like every other address spelling, and must
+        # not win over real hostnames as a "multi-label" name.
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(dns_names=["127.0.0.1."]), 8881)
+        issuer = derive_issuer(self._cert(dns_names=["127.0.0.1.", "keylime.example.com"]), 8881)
+        self.assertEqual(issuer, "https://keylime.example.com:8881")
+
+    def test_stock_resolver_aliases_filtered(self):
+        # The compound spellings stock /etc/hosts files use on
+        # RHEL/Fedora (localhost4.localdomain4, localhost6.localdomain6
+        # and the .localdomain4/6 variants) are localhost-family
+        # identities exactly like their short forms and must never
+        # become issuers -- the filter's docstring claims to cover the
+        # resolver's local aliases.
+        for alias in (
+            "localhost4.localdomain4",
+            "localhost6.localdomain6",
+            "localhost.localdomain4",
+            "localhost.localdomain6",
+            "localhost4.localdomain6",
+            "localhost6.localdomain4",
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(JwtSigningError):
+                    derive_issuer(self._cert(dns_names=[alias]), 8881)
+
+    def test_localhost_substring_in_real_name_still_usable(self):
+        # Over-matching guard: a legitimate name merely CONTAINING the
+        # substring localhost is not under the localhost domain and
+        # must remain usable -- the filter matches the domain and the
+        # alias set, never a substring.
+        issuer = derive_issuer(self._cert(dns_names=["gateway-localhost.example.com"]), 8881)
+        self.assertEqual(issuer, "https://gateway-localhost.example.com:8881")
+
+    def test_dns_san_with_nul_byte_skipped_not_fatal(self):
+        # A NUL byte is legal inside an IA5String dNSName and makes
+        # inet_aton raise ValueError; the entry is skipped like any
+        # other unusable SAN, never fatal for the whole derivation.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["127.0.0.1\x00evil"]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+        issuer = derive_issuer(self._cert(dns_names=["127.0.0.1\x00evil", "keylime.example.com"]), 8881)
+        self.assertEqual(issuer, "https://keylime.example.com:8881")
+
+    def test_wildcard_dns_san_cannot_become_issuer(self):
+        # Wildcards are not valid hostname labels; a wildcard SAN never
+        # becomes an issuer.
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(dns_names=["*.example.com"]), 8881)
+
+    def test_empty_dns_san_skipped_not_fatal(self):
+        # An empty DNS SAN cannot build a URL; it is SKIPPED (not fatal),
+        # and with no other SAN the final error is the generic
+        # no-usable-SAN message naming jwt_issuer.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=[""]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_whitespace_dns_san_skipped_not_fatal(self):
+        # A whitespace-bearing DNS SAN is skipped, so a usable name in the
+        # same certificate still wins.
+        issuer = derive_issuer(self._cert(dns_names=["verifier .example.com", "keylime.example.com"]), 8881)
+        self.assertEqual(issuer, "https://keylime.example.com:8881")
+
+    def test_colon_bearing_dns_san_skipped(self):
+        # A colon cannot appear in a DNS name and would corrupt the
+        # https://host:port form; the entry is skipped.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["host.example.com:9999"]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+
+    def test_dns_san_with_pathlike_suffix_skipped_not_fatal(self):
+        # 'verifier.example/path' passes the StringOrURI check but fails
+        # the hostname rule. It is SKIPPED (not fatal) so the IP fallback
+        # stays reachable. With no other SAN, the final error is the
+        # generic no-usable-SAN message, not the per-SAN hostname message.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["verifier.example/path"]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_dns_san_pathlike_skipped_ip_san_fallback_reached(self):
+        # A bad DNS SAN must not block the IP fallback: the pathlike entry
+        # is skipped, and the usable (non-loopback) IP SAN wins.
+        issuer = derive_issuer(
+            self._cert(dns_names=["verifier.example/path"], ip_addresses=["192.168.1.10"]),
+            8881,
+        )
+        self.assertEqual(issuer, "https://192.168.1.10:8881")
+
+    def test_ip_san_fallback_ipv4(self):
+        # IP SANs are the last resort, after URI and DNS. An IPv4 SAN
+        # becomes https://<ip>:<port> directly.
+        issuer = derive_issuer(self._cert(ip_addresses=["192.168.1.10"]), 8881)
+        self.assertEqual(issuer, "https://192.168.1.10:8881")
+
+    def test_ip_san_non_loopback_preferred_over_loopback(self):
+        # keylime's own CA emits sorted() IP lists, so 127.0.0.1 sorts
+        # before any private service address: a loopback issuer must not
+        # win while a usable non-loopback address is present, whatever
+        # the order.
+        for addresses in (
+            ["127.0.0.1", "192.168.1.10"],
+            ["192.168.1.10", "127.0.0.1"],
+        ):
+            with self.subTest(addresses=addresses):
+                issuer = derive_issuer(self._cert(ip_addresses=addresses), 8881)
+                self.assertEqual(issuer, "https://192.168.1.10:8881")
+
+    def test_ip_san_loopback_never_an_issuer(self):
+        # A loopback IP is never an issuer, not even as a last resort:
+        # an identity built on localhost is no identity, the same
+        # reasoning as the localhost DNS filter. Every IPv6 spelling
+        # that embeds a loopback IPv4 in its low 32 bits is classified
+        # against the embedded address -- IPv4-mapped, the deprecated
+        # IPv4-compatible form, and NAT64 -- so the rule holds on
+        # interpreters where ipaddress does not delegate to it.
+        for address in (
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:127.1.2.3",
+            "64:ff9b::7f00:1",
+            "64:ff9b::127.0.0.1",
+        ):
+            with self.subTest(address=address):
+                with self.assertRaises(JwtSigningError) as ctx:
+                    derive_issuer(self._cert(ip_addresses=[address]), 8881)
+                self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+                self.assertIn("jwt_issuer", str(ctx.exception))
+        # With a usable address present, the loopback entries are
+        # simply skipped.
+        for addresses in (["127.0.0.1", "192.168.1.10"], ["192.168.1.10", "127.0.0.1"]):
+            with self.subTest(addresses=addresses):
+                issuer = derive_issuer(self._cert(ip_addresses=addresses), 8881)
+                self.assertEqual(issuer, "https://192.168.1.10:8881")
+
+    def test_ip_san_embedded_unspecified_and_link_local_skipped(self):
+        # The embedded-IPv4 classification covers the other two skipped
+        # classes too, so mapped spellings of the null and on-link
+        # identities are skipped on every interpreter, not only the
+        # ones whose ipaddress delegates to ipv4_mapped.
+        for address in ("::ffff:0.0.0.0", "::0.0.0.0", "::ffff:169.254.1.1", "64:ff9b::169.254.1.1"):
+            with self.subTest(address=address):
+                with self.assertRaises(JwtSigningError):
+                    derive_issuer(self._cert(ip_addresses=[address]), 8881)
+        # An embedded NON-skipped address still derives (bracketed IPv6 form).
+        issuer = derive_issuer(self._cert(ip_addresses=["64:ff9b::192.168.1.10"]), 8881)
+        self.assertEqual(issuer, "https://[64:ff9b::c0a8:10a]:8881")
+
+    def test_ip_san_unspecified_skipped(self):
+        # 0.0.0.0 / :: carry no identity at all.
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(ip_addresses=["0.0.0.0"]), 8881)
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(ip_addresses=["::"]), 8881)
+        issuer = derive_issuer(self._cert(ip_addresses=["0.0.0.0", "192.168.1.10"]), 8881)
+        self.assertEqual(issuer, "https://192.168.1.10:8881")
+
+    def test_ip_san_link_local_skipped(self):
+        # Link-local addresses are on-link only; an fe80:: URL without a
+        # zone ID is not even dereferenceable. Not identities.
+        for address in ("169.254.1.1", "fe80::1"):
+            with self.subTest(address=address):
+                with self.assertRaises(JwtSigningError):
+                    derive_issuer(self._cert(ip_addresses=[address]), 8881)
+                issuer = derive_issuer(self._cert(ip_addresses=[address, "192.168.1.10"]), 8881)
+                self.assertEqual(issuer, "https://192.168.1.10:8881")
+
+    def test_ip_san_fallback_ipv6_bracketed(self):
+        # IPv6 requires brackets in the URL authority (RFC 3986).
+        issuer = derive_issuer(self._cert(ip_addresses=["2001:db8::1"]), 8881)
+        self.assertEqual(issuer, "https://[2001:db8::1]:8881")
+
+    def test_uri_san_wins_over_ip_san(self):
+        issuer = derive_issuer(
+            self._cert(uri_names=["https://explicit.example.com"], ip_addresses=["127.0.0.1"]),
+            8881,
+        )
+        self.assertEqual(issuer, "https://explicit.example.com")
+
+    def test_dns_san_wins_over_ip_san(self):
+        issuer = derive_issuer(
+            self._cert(dns_names=["verifier.example.com"], ip_addresses=["127.0.0.1"]),
+            8881,
+        )
+        self.assertEqual(issuer, "https://verifier.example.com:8881")
+
+    def test_dns_san_trailing_root_dot_accepted(self):
+        # RFC 1035 absolute-FQDN spelling: one terminal dot after a valid
+        # hostname. 'localhost.' is already filtered by the localhost
+        # check's rstrip, so only the hostname regex needs the exception.
+        # The dot itself is dropped from the issuer: RFC 7519 StringOrURI
+        # comparison is exact, so the derived iss must carry the dotless
+        # form relying parties use.
+        issuer = derive_issuer(self._cert(dns_names=["verifier.example."]), 8881)
+        self.assertEqual(issuer, "https://verifier.example:8881")
+
+    def test_dns_san_trailing_dot_loses_to_fqdn_preference(self):
+        # The dot does not change the tier logic: the FQDN preference
+        # counts labels on the rstripped name, and the chosen name is
+        # normalized either way.
+        issuer = derive_issuer(self._cert(dns_names=["verifier.", "verifier.example.com"]), 8881)
+        self.assertEqual(issuer, "https://verifier.example.com:8881")
+
+    def test_dns_san_double_trailing_dot_rejected(self):
+        # Only ONE terminal dot is the absolute spelling; two is malformed.
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(self._cert(dns_names=["verifier.example.."]), 8881)
+
+    def test_ip_san_network_object_skipped(self):
+        # A network SAN (e.g. 192.0.2.0/24) is not an individual address
+        # and cannot become a URL authority. It is skipped, not used.
+        with self.assertRaises(JwtSigningError):
+            derive_issuer(
+                self._cert(ip_addresses=["192.0.2.0/24"]),
+                8881,
+            )
+
+    def test_ip_san_network_skipped_individual_used(self):
+        # A network SAN does not block the individual address after it.
+        issuer = derive_issuer(
+            self._cert(ip_addresses=["192.0.2.0/24", "192.0.2.1"]),
+            8881,
+        )
+        self.assertEqual(issuer, "https://192.0.2.1:8881")
+
+    def test_dns_san_hostname_label_rules(self):
+        # RFC 1123 label rules: no leading/trailing hyphen, alphanumeric
+        # and hyphen only, no empty labels. Valid names pass verbatim.
+        for dns, valid in (
+            ("verifier.example.com", True),
+            ("a", True),
+            ("a-b.example", True),
+            ("-lead.example", False),
+            ("trail-.example", False),
+            ("double..dot", False),
+            ("under_score.example", False),
+        ):
+            with self.subTest(dns=dns):
+                if valid:
+                    issuer = derive_issuer(self._cert(dns_names=[dns]), 8881)
+                    self.assertEqual(issuer, f"https://{dns}:8881")
+                else:
+                    with self.assertRaises(JwtSigningError):
+                        derive_issuer(self._cert(dns_names=[dns]), 8881)
+
+    def test_localhost_matching_is_case_insensitive(self):
+        # RFC 4343: DNS is case-insensitive; a trailing dot is the
+        # absolute-domain spelling. Both must filter like localhost.
+        cert = self._cert(dns_names=["LOCALHOST", "keylime.local"])
+        self.assertEqual(derive_issuer(cert, 8881), "https://keylime.local:8881")
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(dns_names=["localhost."]), 8881)
+        self.assertIn("jwt_issuer", str(ctx.exception))
+
+    def test_uri_san_with_control_characters_skipped(self):
+        # An invalid URI SAN is skipped (not fatal), so the DNS SAN or IP
+        # fallback stays reachable.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(uri_names=["spiffe://example.org/ver\x01ifier"]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+
+    def test_uri_san_with_whitespace_skipped(self):
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(uri_names=["spiffe://example.org/ver ifier"]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+
+    def test_uri_san_invalid_skipped_dns_san_used(self):
+        # A bad URI SAN must not block the DNS SAN fallback.
+        issuer = derive_issuer(
+            self._cert(uri_names=["spiffe://example.org/ver ifier"], dns_names=["verifier.example.com"]),
+            8881,
+        )
+        self.assertEqual(issuer, "https://verifier.example.com:8881")
+
+    def test_uri_san_without_scheme_skipped(self):
+        # RFC 5280 requires a URI SAN to have a scheme (colon-bearing).
+        # Colon-free strings are valid for explicit jwt_issuer (RFC 7519
+        # StringOrURI) but not as a URI SAN.
+        with self.assertRaises(JwtSigningError) as ctx:
+            derive_issuer(self._cert(uri_names=["relative"]), 8881)
+        self.assertIn("no usable Subject Alternative Name", str(ctx.exception))
+
+    def test_zero_config_ca_shaped_certificate(self):
+        # The shape keylime's own CA produces (ca_impl_openssl
+        # get_san_entries): sorted DNS names with the short hostname
+        # before its FQDN, plus sorted IP addresses with 127.0.0.1
+        # first. The FQDN must win over the short hostname, and the
+        # loopback IP must not be reached at all.
+        cert = self._cert(
+            dns_names=["localhost", "verifier", "verifier.example.com"],
+            ip_addresses=["127.0.0.1", "192.168.1.10"],
+        )
+        self.assertEqual(derive_issuer(cert, 8881), "https://verifier.example.com:8881")
+
+    def test_signer_rejects_configured_issuer_with_control_characters(self):
+        jwk = generate_signing_key("ES256")
+        with self.assertRaises(JwtSigningError) as ctx:
+            JwtSigner(jwk, issuer="https://verifier.example.com/\x1f")
+        self.assertIn("StringOrURI", str(ctx.exception))
+
+    def test_signer_rejects_configured_issuer_with_whitespace(self):
+        jwk = generate_signing_key("ES256")
+        with self.assertRaises(JwtSigningError) as ctx:
+            JwtSigner(jwk, issuer="https://verifier .example.com")
+        self.assertIn("StringOrURI", str(ctx.exception))
+
+    def test_colon_bearing_issuer_must_be_valid_uri(self):
+        # RFC 7519 StringOrURI: a value containing a colon must be a URI.
+        # A scheme must start with a letter (RFC 3986), so '1:issuer' is
+        # rejected on both the configured and the SAN path.
+        for bad in ("1:issuer", ":issuer", "ht tp://v.example"):
+            with self.subTest(issuer=bad):
+                jwk = generate_signing_key("ES256")
+                with self.assertRaises(JwtSigningError):
+                    JwtSigner(jwk, issuer=bad)
+        # valid URIs and colon-free strings pass
+        for good in ("https://verifier.example.com", "urn:example:issuer", "issuer"):
+            with self.subTest(issuer=good):
+                jwk = generate_signing_key("ES256")
+                signer = JwtSigner(jwk, issuer=good)
+                self.assertEqual(signer.issuer, good)
+
+
+class ValidateIssTest(unittest.TestCase):
+    """The RFC 7519 StringOrURI gate every issuer path goes through."""
+
+    def test_rejects_invalid_issuers(self):
+        for bad in (
+            "",  # empty
+            "https:",  # bare scheme, empty scheme-specific part
+            "https://host/%ZZ",  # invalid percent-encoding
+            "https://[::1:8881",  # unbalanced bracket
+            "https://host/p]ath[weird",  # brackets outside the authority's host
+            "https://exаmple.com",  # Cyrillic homograph (non-ASCII)
+            "https://evil.example\u202epath",  # bidi format character
+            "https:\\evil.example",  # backslash: not an RFC 3986 character
+            "https://user@evil@host",  # multiple '@' in the authority
+            "https://a@b@[::1]:8881",  # the '@' count is checked even with a bracketed host
+            "https://[::1]evil.com:8881",  # arbitrary text after the closing bracket
+            "https://[::1]:8881/p]ath[weird",  # a second bracket pair in the path
+            "https://example.com#f1#f2",  # a URI has at most one fragment separator
+            "https://ex<ample>.com",  # characters outside the RFC 3986 set
+            "https://host/a|b",  # characters outside the RFC 3986 set
+            "https://host/path?a[]=1",  # brackets outside a bracketed host, incl. queries: deliberately stricter
+            "https://[not-an-ip]:8881",  # the bracketed host must be an IP literal
+            "mailto:[::1]",  # brackets require an authority component
+            "issuer\x01",  # control characters are rejected in colon-free values too
+            "1:issuer",  # scheme must start with a letter
+            ":issuer",  # empty scheme
+        ):
+            with self.subTest(issuer=bad):
+                with self.assertRaises(JwtSigningError):
+                    validate_iss(bad)
+
+    def test_accepts_valid_issuers(self):
+        for good in (
+            "https://verifier.example.com",
+            "https://[::1]:8881",  # bracketed host with a port
+            "https://[::1]:",  # bracketed host with an empty port (RFC 3986: port = *DIGIT)
+            "https://[2001:db8::1]:8881/v3",  # path after a bracketed authority
+            "https://[2001:db8::1]/path",  # no port at all
+            "https://[::1]?q=1",  # query after a bracketed authority
+            "https://example.com/path%20name",  # valid percent-encoding
+            "https://example.com/%2f",  # lowercase hex escapes are valid
+            "file:///etc/keylime",  # empty authority is grammar-valid
+            "https://user@example.com",  # single userinfo '@'
+            "spiffe://cluster/ns/default/sa/verifier",
+            "urn:example:issuer",
+            "issuer",  # colon-free StringOrURI
+        ):
+            with self.subTest(issuer=good):
+                validate_iss(good)
 
 
 if __name__ == "__main__":
