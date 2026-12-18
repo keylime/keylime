@@ -11,9 +11,11 @@ as specified by enhancement-133 (EAT/EAR signed results). It owns:
 - the standard claims (``iss``, ``iat``, ``nbf``, ``exp``, ``jti``)
   and the ``kid`` header, derived as an RFC 7638 JWK thumbprint.
 
-The JWKS endpoint (SECENGSP-12709) and issuer resolution (SECENGSP-12719)
-are handled elsewhere; until an issuer is set, ``JwtSigner.sign()``
-refuses to produce tokens.
+The JWKS endpoint that publishes the public keys is a separate change.
+Issuer identity is resolved by the verifier at startup, either from the
+``jwt_issuer`` option or, when that is unset, derived from the verifier
+TLS certificate's Subject Alternative Names (see ``derive_issuer``); a
+signer constructed without an issuer refuses to sign.
 
 The signer is initialized by the ``keylime_verifier`` entrypoint
 (``keylime.cmd.verifier:main``) before workers are forked; the legacy
@@ -23,8 +25,11 @@ The signer is initialized by the ``keylime_verifier`` entrypoint
 import base64
 import errno
 import fcntl
+import ipaddress
 import json
 import os
+import re
+import socket
 import stat
 import tempfile
 import threading
@@ -33,6 +38,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from jwcrypto.common import JWException
 from jwcrypto.jwk import JWK
@@ -118,6 +124,31 @@ TOKEN_TYPE = "JWT"
 AUTOGEN_KEY_DIRNAME = "signing"
 AUTOGEN_KEY_FILENAME = "jwt_signing_key.pem"
 
+# DNS names never used for a derived issuer: an identity built on localhost
+# is no identity. A best-effort hygiene filter, not a security control --
+# bypassing it requires the same root access that sets jwt_issuer directly.
+# Covers the RFC 6761 special-use spellings: the localhost domain itself
+# and any name under it, plus the resolver's local aliases (see the
+# alias-family rule below). The comparison is case-insensitive and ignores
+# a trailing dot (RFC 4343 DNS semantics).
+_LOCALHOST_EXACT_NAMES = frozenset({"localhost", "localhost.localdomain", "localhost4", "localhost6"})
+
+# The resolver's local-alias family as the stock /etc/hosts files spell
+# it: any localhost* label joined to any localdomain* label
+# (localhost4.localdomain4, localhost6.localdomain6, and their siblings).
+_LOCALHOST_ALIAS_FIRST = frozenset({"localhost", "localhost4", "localhost6"})
+_LOCALHOST_ALIAS_SECOND = frozenset({"localdomain", "localdomain4", "localdomain6"})
+
+
+def _is_localhost_name(name: str) -> bool:
+    normalized = name.lower().rstrip(".")
+    if normalized in _LOCALHOST_EXACT_NAMES:
+        return True
+    labels = normalized.split(".")
+    if len(labels) == 2 and labels[0] in _LOCALHOST_ALIAS_FIRST and labels[1] in _LOCALHOST_ALIAS_SECOND:
+        return True
+    return normalized.endswith(".localhost")
+
 
 class JwtSigningError(Exception):
     """Raised when JWT signing cannot be performed or configured."""
@@ -149,6 +180,17 @@ class JwtKeyIncompatibleError(JwtSigningError):
         self.kid = kid
 
 
+class JwtIssuerUnresolvableError(JwtSigningError):
+    """Raised when a certificate yields no usable issuer.
+
+    A subclass so the verifier can tell "the certificate simply has no
+    usable Subject Alternative Name" (start unsigned, warn) apart from
+    "the certificate cannot be read or parsed" (fatal): legacy CN-only
+    certificates must not stop the verifier while nothing consumes
+    signed results.
+    """
+
+
 def _validate_algorithm(algorithm: str) -> str:
     """Check the algorithm against the denylist and return it (stripped).
 
@@ -163,6 +205,139 @@ def _validate_algorithm(algorithm: str) -> str:
             f"JWT signing algorithm '{algorithm}' is not allowed: 'none' and symmetric (HS*) algorithms are denied"
         )
     return algorithm
+
+
+# RFC 3986: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+# Every character a URI may contain per RFC 3986 (unreserved,
+# sub-delims, gen-delims, and the percent sign starting an escape).
+# This allowlist IS the character policy: anything outside it -- "<",
+# ">", "|", backtick, quotes, and everything else RFC 3986 forbids --
+# is rejected here rather than enumerated as forbidden one at a time.
+_URI_CHARSET_RE = re.compile(r"[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*")
+
+# What may follow the closing bracket of a bracketed host inside the
+# authority: nothing, or a port (RFC 3986: port = *DIGIT, so the empty
+# port spelling is grammar-valid). Arbitrary text after the bracket
+# would make the authority ambiguous (https://[::1]evil.com).
+_BRACKET_TAIL_RE = re.compile(r"(?::\d*)?")
+
+# RFC 1123 hostname, strictly: alphanumerics and hyphens per label (no
+# leading/trailing hyphen), labels joined by dots, no other characters.
+# One optional terminal dot is the absolute-FQDN spelling (RFC 1035) and
+# is accepted. Applied before interpolating a DNS SAN into
+# https://<host>:<port>, where any other character silently changes the
+# shape of the resulting URL.
+_HOSTNAME_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME_RE = re.compile(rf"{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*\.?")
+
+# Characters allowed inside a bracketed IPv6 literal (RFC 3986
+# IP-literal; the zone-id spelling carries percent-encoding).
+_IP_LITERAL_INNER_RE = re.compile(r"[0-9A-Fa-f:.%]+")
+
+
+def _validate_uri(value: str) -> None:
+    """Validate a colon-bearing issuer as an RFC 3986 URI.
+
+    The character policy is an allowlist -- the exact RFC 3986 legal
+    character set -- plus structural checks: a nonempty scheme-specific
+    part, ASCII only, no backslash, every ``%`` starting a complete
+    escape triplet, at most one ``#``, at most one ``[`` and one ``]``
+    in the whole value, brackets confined to a balanced bracketed host
+    inside the authority whose content is an IP literal, at most one
+    ``@`` in the authority (whether or not brackets are present), and
+    only an optional numeric port after the closing bracket. Query
+    strings are held stricter than RFC 3986 (brackets such as
+    ``?a[]=1`` are rejected, like every bracket outside a bracketed
+    host) because the value is an issuer identifier, not an arbitrary
+    document address. Grammar-valid but questionable shapes are left
+    to the operator: ``file:///path`` legitimately has an empty
+    authority, so none is rejected here.
+    """
+    scheme, ssp = value.split(":", 1)
+    if _SCHEME_RE.fullmatch(scheme) is None:
+        raise JwtSigningError(f"JWT issuer {value!r} contains a colon but its scheme is not valid per RFC 3986")
+    if not ssp:
+        raise JwtSigningError(f"JWT issuer {value!r} is a bare scheme with nothing after the colon")
+    if not value.isascii():
+        raise JwtSigningError(
+            f"JWT issuer {value!r} is not a valid URI: RFC 3986 restricts URIs to US-ASCII characters"
+        )
+    if "\\" in value:
+        raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: backslash is not an RFC 3986 character")
+    if value.count("#") > 1:
+        raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: a URI has at most one fragment separator")
+    if value.count("[") > 1 or value.count("]") > 1:
+        raise JwtSigningError(
+            f"JWT issuer {value!r} is not a valid URI: brackets may appear only once, as the bracketed host"
+        )
+    if _URI_CHARSET_RE.fullmatch(value) is None:
+        raise JwtSigningError(
+            f"JWT issuer {value!r} is not a valid URI: it contains characters outside the RFC 3986 set"
+        )
+    bad_escape = re.search(r"%(?![0-9A-Fa-f][0-9A-Fa-f])", value)
+    if bad_escape is not None:
+        raise JwtSigningError(
+            f"JWT issuer {value!r} is not a valid URI: invalid percent-encoding at offset {bad_escape.start()}"
+        )
+
+    authority: Optional[str] = None
+    if ssp.startswith("//"):
+        authority = ssp[2:]
+        for separator in ("/", "?", "#"):
+            authority = authority.split(separator, 1)[0]
+
+    if "[" in value or "]" in value:
+        if authority is None:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: brackets require an authority component")
+        if "[" not in authority or "]" not in authority:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: brackets outside the authority's host")
+        open_idx = authority.index("[")
+        close_idx = authority.index("]")
+        if authority.count("[") != 1 or authority.count("]") != 1 or close_idx < open_idx:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: unbalanced brackets in the host")
+        if not _IP_LITERAL_INNER_RE.fullmatch(authority[open_idx + 1 : close_idx]):
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: the bracketed host is not an IP literal")
+        host = authority.rsplit("@", 1)[-1]
+        if not (host.startswith("[") and "]" in host):
+            raise JwtSigningError(
+                f"JWT issuer {value!r} is not a valid URI: brackets must delimit the host, not the userinfo"
+            )
+        if _BRACKET_TAIL_RE.fullmatch(authority[close_idx + 1 :]) is None:
+            raise JwtSigningError(
+                f"JWT issuer {value!r} is not a valid URI: only a numeric port may follow the bracketed host"
+            )
+
+    # The userinfo check runs whether or not brackets are present:
+    # with brackets, https://a@b@[::1]:8881 must not slip through on
+    # the strength of the bracket checks alone.
+    if authority is not None and authority.count("@") > 1:
+        raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: multiple '@' in the authority")
+
+
+def validate_iss(value: str) -> None:
+    """Reject issuer values that cannot appear in an ``iss`` claim.
+
+    Control characters (C0/C1, including DEL), whitespace and empty
+    values are rejected, and a colon-bearing value must be a valid URI
+    per RFC 7519 StringOrURI: an RFC 3986 scheme, characters limited
+    to the RFC 3986 set, valid percent-encoding, at most one ``#``
+    and one bracket pair, brackets only in a bracketed host with a
+    numeric port at most after it, and a single ``@`` in the
+    authority. Colon-free values stay valid: StringOrURI allows any
+    string without a colon. This is the one rule every issuer path
+    goes through, whether the value came from configuration or from a
+    certificate SAN.
+    """
+    if not value:
+        raise JwtSigningError("JWT issuer must not be empty")
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or c.isspace() for c in value):
+        raise JwtSigningError(
+            f"JWT issuer is not a valid StringOrURI (contains control characters or whitespace): {value!r}"
+        )
+    if ":" in value:
+        _validate_uri(value)
 
 
 def _check_asymmetric(jwk: JWK) -> None:
@@ -556,7 +731,7 @@ def _set_kid(jwk: JWK) -> JWK:
 
     The thumbprint is a pure function of the public key, so it is stable
     across re-provisioning of the same key material. The JWKS endpoint
-    (SECENGSP-12709) derives its kids with the same library call.
+    derives its kids with the same library call.
     """
     jwk["kid"] = jwk.thumbprint()
     return jwk
@@ -702,6 +877,181 @@ def generate_signing_key(algorithm: str = "ES256", persist_path: Optional[str] =
         _persist_key(jwk, persist_path)
         logger.info("generated new JWT signing key %s, kid=%s", persist_path, jwk.get("kid"))
     return jwk
+
+
+def derive_issuer(certificate: x509.Certificate, port: int) -> str:
+    """Derive the JWT issuer from a certificate's Subject Alternative Names.
+
+    URI SANs win over DNS SANs and are used verbatim (a URI SAN is an
+    explicit identity intent, e.g. a SPIFFE ID, and is not a hostname
+    -- localhost filtering does not apply to it, the same way it does
+    not apply to an explicit ``jwt_issuer``). Otherwise a usable DNS
+    SAN becomes ``https://<host>:<port>``: multi-label names (FQDNs)
+    are preferred over single-label hostnames, because keylime's own
+    CA sorts DNS SANs alphabetically and a short hostname always sorts
+    before its own FQDN. Names under the RFC 6761 localhost domain
+    (localhost itself, localhost.localdomain, localhost4/6, anything
+    ending in ``.localhost``) are skipped, as are IPv4 spellings that
+    ``inet_aton`` accepts inside a DNS label (``192.168.1.10``,
+    ``127.1``, ``2130706433``): the entry is dropped entirely -- the
+    IP tier reads only IPAddress SANs, so an address smuggled into a
+    DNS label is never an issuer candidate. IP SANs are the last resort: a
+    non-loopback IP SAN becomes ``https://<ip>:<port>`` (bracketed for
+    IPv6). Unspecified (``0.0.0.0``, ``::``) and link-local
+    (``169.254/16``, ``fe80::/10``) addresses are skipped -- they are
+    not identities anyone off-host or off-link can act on -- and a
+    loopback address is never used, not even as a last resort: an
+    identity built on localhost is no identity (the same reasoning
+    as the localhost DNS filter, which likewise does not constrain an
+    explicit ``jwt_issuer`` or a URI SAN), and IPv6 spellings that
+    embed an IPv4 address -- mapped, IPv4-compatible, NAT64 -- are
+    classified against both forms so the rule holds across the
+    supported Python range. A certificate whose only SANs are
+    loopback fails like any other with no usable SAN: JwtSigningError
+    is raised with a remediation naming ``jwt_issuer``. The ``port`` is
+    validated here as every issuer value is validated at the point
+    it is assembled (JwtSigner re-checks the derived string): bools
+    are rejected explicitly because ``bool`` is an ``int`` subclass,
+    and the range is 1-65535 -- a port outside it cannot name the
+    https endpoint the issuer URL claims to be.
+    """
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise JwtSigningError(
+            f"cannot derive the JWT issuer: the port must be an integer between 1 and 65535, got {port!r}; "
+            "check the port option in the [verifier] section"
+        )
+    try:
+        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound as e:
+        raise JwtIssuerUnresolvableError(
+            "cannot derive the JWT issuer: the verifier TLS certificate carries no "
+            "Subject Alternative Name extension; set jwt_issuer in the [verifier] section"
+        ) from e
+    except (x509.DuplicateExtension, x509.UnsupportedGeneralNameType, ValueError) as e:
+        # A malformed certificate (duplicate SAN extension, unparsable
+        # contents, or a general name type the library cannot parse,
+        # such as x400Address) must surface as the documented error
+        # type, not as a raw cryptography exception. The parse is
+        # all-or-nothing for this class: one exotic general name makes
+        # the whole extension unresolvable (the fatal class), unlike a
+        # bad DNS entry below, which is skipped.
+        raise JwtSigningError(
+            "cannot derive the JWT issuer: the verifier TLS certificate's Subject Alternative Name "
+            f"extension is unreadable: {e}; set jwt_issuer in the [verifier] section"
+        ) from e
+
+    for uri in san.get_values_for_type(x509.UniformResourceIdentifier):
+        # RFC 5280 requires a URI SAN to have a scheme; validate_iss also
+        # accepts colon-free strings for explicit jwt_issuer settings
+        # (RFC 7519 StringOrURI allows them), so the scheme requirement
+        # is enforced here, not there. A URI SAN without a colon is not a
+        # valid candidate: it is skipped, not fatal.
+        try:
+            validate_iss(uri)
+        except JwtSigningError:
+            continue
+        if ":" not in uri:
+            continue
+        return uri
+
+    # A DNS SAN is a hostname, and it is interpolated into
+    # https://<host>:<port>. The entry is validated AS A HOSTNAME before
+    # interpolation, not just as a StringOrURI: values like
+    # 'verifier.example/path' pass every character-level check and
+    # produce a URL whose authority has no port. One rule per label:
+    # RFC 1123 alphanumerics and hyphen (no leading/trailing hyphen),
+    # labels joined by dots, one optional terminal dot, no other
+    # characters.
+    #
+    # An entry that fails any check is SKIPPED, not fatal: a
+    # certificate can carry a mix of unusable and usable SANs
+    # (keylime's own CA emits the build hostname alongside a
+    # loopback IP), and one bad entry must not block the IP fallback
+    # below. The error only fires when no SAN of any kind is usable.
+    dns_candidates = []
+    for dns in san.get_values_for_type(x509.DNSName):
+        if _is_localhost_name(dns):
+            continue
+        try:
+            # The trailing dot is stripped first: an address spelling
+            # like 127.0.0.1. must be recognized as an address wherever
+            # the platform's inet_aton lands on it. inet_aton also
+            # raises ValueError (not OSError) for malformed input such
+            # as an embedded NUL, which IA5String permits in a dNSName;
+            # a bad entry is skipped, never fatal for the derivation.
+            socket.inet_aton(dns.rstrip("."))
+            # An IPv4 address in a DNS label -- dotted-quad or an
+            # inet_aton-lenient spelling like 127.1 -- is not a
+            # hostname, and the entry is dropped entirely: the IP tier
+            # reads only IPAddress SANs, so an address smuggled into
+            # a DNS label is never an issuer candidate (with nothing
+            # else usable, the no-usable-SAN failure below fires).
+            continue
+        except (OSError, ValueError):
+            pass
+        if _HOSTNAME_RE.fullmatch(dns) is None:
+            continue
+        dns_candidates.append(dns)
+    if dns_candidates:
+        # FQDNs first, certificate order within each class: keylime's
+        # own CA sorts DNS names alphabetically and a short hostname is
+        # always a prefix of its FQDN, so "first usable entry" alone
+        # would pick the short name over the name relying parties can
+        # actually resolve.
+        multi_label = [d for d in dns_candidates if d.rstrip(".").count(".") >= 1]
+        chosen = multi_label[0] if multi_label else dns_candidates[0]
+        # Drop the terminal root-zone dot: the absolute-FQDN spelling is
+        # accepted as a name, but the issuer must carry the dotless form
+        # relying parties actually compare -- RFC 7519 StringOrURI
+        # comparison is exact, and https://host.example.:8881 would read
+        # as a different issuer than https://host.example.com:8881.
+        chosen = chosen.rstrip(".")
+        return f"https://{chosen}:{port}"
+
+    for ip_san in san.get_values_for_type(x509.IPAddress):
+        if isinstance(ip_san, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            # A network SAN (e.g. 192.0.2.0/24) is not an individual
+            # address and cannot become a URL authority. Skip it.
+            continue
+        # An IPv6 address can carry an IPv4 address inside it, and the
+        # classification must follow BOTH forms: ipaddress delegates
+        # mapped-address properties to the embedded address only on newer
+        # interpreters, and the rule must hold across the whole supported
+        # Python range. The low-32-bit embedding spellings are covered
+        # uniformly: IPv4-mapped (::ffff:a.b.c.d), the deprecated
+        # IPv4-compatible (::a.b.c.d -- which is also how ::1 spells its
+        # loopback, so the original form must stay in the check), and
+        # NAT64 (64:ff9b::a.b.c.d).
+        candidates = [ip_san]
+        if isinstance(ip_san, ipaddress.IPv6Address) and (
+            int(ip_san) >> 96 == 0x64FF9B or int(ip_san) >> 32 in (0, 0xFFFF)
+        ):
+            candidates.append(ipaddress.IPv4Address(int(ip_san) & 0xFFFFFFFF))
+        if any(a.is_loopback for a in candidates):
+            # A loopback address is never an issuer, not even as a
+            # last resort: an identity built on localhost is no
+            # identity (the same reasoning as the localhost DNS filter
+            # above -- which, like this one, does not constrain an
+            # explicit jwt_issuer or a URI SAN). Skipped like every
+            # other unusable SAN; a loopback-only certificate takes the
+            # no-usable-SAN failure below.
+            continue
+        if any(a.is_unspecified for a in candidates):
+            # 0.0.0.0 / :: -- no identity at all.
+            continue
+        if any(a.is_link_local for a in candidates):
+            # 169.254/16, fe80::/10 -- on-link only, and an IPv6
+            # link-local URL without a zone ID is not even
+            # dereferenceable. Not an identity.
+            continue
+        return f"https://[{ip_san}]:{port}" if ip_san.version == 6 else f"https://{ip_san}:{port}"
+
+    raise JwtIssuerUnresolvableError(
+        "cannot derive the JWT issuer: no usable Subject Alternative Name was found on the "
+        "verifier TLS certificate (a URI SAN, a non-localhost DNS SAN that is a valid hostname, "
+        "or a non-loopback IP SAN); set jwt_issuer in the [verifier] section, or provide a certificate "
+        "with a usable Subject Alternative Name"
+    )
 
 
 @contextmanager
@@ -877,11 +1227,13 @@ class JwtSigner:
     The signer owns the standard claims and the full protected header:
     caller-supplied ``iss``/``iat``/``nbf``/``exp``/``jti`` values are
     overwritten, and no caller-supplied header material is honored.
-    ``sign()`` refuses to produce tokens until an issuer is set (issuer
-    resolution is SECENGSP-12719's job). The signer keeps its own key,
-    rebuilt from the caller's parameters at construction, so later
-    changes to the caller-side JWK object cannot move the signer to
-    another key or kid.
+    ``sign()`` refuses to produce tokens until an issuer is set; the
+    issuer is fixed at construction -- the verifier resolves it at
+    startup, from configuration or the TLS certificate's Subject
+    Alternative Names -- and there is deliberately no setter. The
+    signer keeps its own key, rebuilt from the caller's parameters at
+    construction, so later changes to the caller-side JWK object
+    cannot move the signer to another key or kid.
     """
 
     def __init__(
@@ -927,6 +1279,11 @@ class JwtSigner:
 
         self._key = signing_key
         self._algorithm = algorithm
+        if issuer is not None:
+            # Defense in depth: the verifier validates the issuer before
+            # any signing state is touched; this is the final gate every
+            # issuer passes through, whichever path produced it.
+            validate_iss(issuer)
         self._issuer = issuer
         self._expiration_seconds = expiration_seconds
 
@@ -937,10 +1294,6 @@ class JwtSigner:
     @property
     def issuer(self) -> Optional[str]:
         return self._issuer
-
-    @issuer.setter
-    def issuer(self, value: str) -> None:
-        self._issuer = value
 
     @property
     def kid(self) -> Optional[str]:
