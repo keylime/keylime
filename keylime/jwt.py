@@ -27,6 +27,7 @@ import json
 import os
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -261,90 +262,196 @@ def _probe_sign(jwk: JWK, algorithm: str) -> None:
         ) from e
 
 
-def _prepare_key_dir(key_dir: str) -> None:
-    """Ensure the signing-key directory exists with mode 0700, owned by us,
-    and recorded durably in its parent.
+# The umask is process-global, so a pinned umask must never overlap
+# another umask-sensitive operation in the same process: without the
+# lock, two concurrent creators would each "restore" the other's pinned
+# value and leave the process umask permanently tightened (a
+# thread-race only; per-process pre-fork startup cannot race itself).
+_UMASK_LOCK = threading.Lock()
 
-    A freshly created directory is chmod-ed explicitly so the mode does
-    not depend on the process umask. A pre-existing directory is validated
-    for owner and mode BEFORE any repair: the group/world policy applies
-    to the directory as it was found, so repairing first would launder a
-    group-accessible stranded directory into acceptance. The directory
-    must also be owned by the verifier's effective user (mode alone gives
-    false assurance: another owner can replace the stored key and the
-    lock file regardless of who can read them). A directory with no owner
-    permissions at all -- mode 000, a crash between creation and the
-    chmod, or a umask-0777 creator -- is repaired via that ownership,
-    after passing the policy checks; a deliberately restricted directory
-    that keeps any owner bit is left alone. The parent directory is
-    synced on EVERY path, not just after creation: a creator that died
-    before its own sync leaves the entry's durability unproven, and the
-    next start must not treat directory existence as proof of it.
+
+def _mkdir_pinned(path: str) -> None:
+    """Create one directory with an exact mode, immune to the umask.
+
+    ``mkdir`` applies ``mode & ~umask``; pinning the umask around the
+    call makes the mode exact by mechanism. Always call under
+    ``_UMASK_LOCK`` -- the save/restore pair must not interleave with
+    another.
     """
-    if os.path.isdir(key_dir):
-        try:
-            dir_stat = os.stat(key_dir)
-            mode = stat.S_IMODE(dir_stat.st_mode)
-        except OSError as e:
-            raise JwtKeyError(f"cannot inspect JWT signing key directory {key_dir}: {e}") from e
-        if dir_stat.st_uid != os.geteuid():
-            raise JwtKeyError(
-                f"JWT signing key directory {key_dir} is owned by uid {dir_stat.st_uid} but the verifier runs as "
-                f"uid {os.geteuid()}; its owner can replace the stored key and lock file, so the verifier must "
-                f"own the directory. Run: chown {os.geteuid()} {key_dir}"
-            )
-        # The group/world check runs on the mode as found: repairing a
-        # stranded directory first would silently wipe the very group bits
-        # it is rejected for.
-        if mode & 0o077:
-            raise JwtKeyError(
-                f"JWT signing key directory {key_dir} must not be group/world accessible (mode {mode:o}); "
-                f"run: chmod 700 {key_dir}"
-            )
-        if not mode & 0o700:
-            # Owner bits entirely absent is the stranded-creation case (a
-            # umask-0777 crash between the mkdir and the chmod) -- the
-            # group and world bits were already rejected above, so this
-            # branch is exactly mode 000. A deliberately restricted
-            # directory that keeps ANY owner bit never gets here: its
-            # persist fails with the usual clear error instead.
-            try:
-                os.chmod(key_dir, 0o700)
-            except OSError as e:
-                raise JwtKeyError(
-                    f"cannot restore owner permissions on JWT signing key directory {key_dir}: {e}"
-                ) from e
-    else:
-        try:
-            os.makedirs(key_dir, mode=0o700, exist_ok=True)
-        except OSError as e:
-            raise JwtKeyError(f"cannot create JWT signing key directory {key_dir}: {e}") from e
-        try:
-            os.chmod(key_dir, 0o700)
-        except OSError as e:
-            raise JwtKeyError(f"cannot set permissions on JWT signing key directory {key_dir}: {e}") from e
-    # Sync the parent so the directory entry itself is durable, on every
-    # path: the rename sync in _persist_key covers the key INSIDE this
-    # directory, not the entry of the directory in its parent. Running on
-    # every path also retries a creator's sync when it died before its
-    # own -- directory existence alone proves nothing about durability.
-    # Filesystems without directory fsync support (ENOTSUP/EINVAL) only
-    # warn. Nothing has been written into the directory yet at this point,
-    # so a real I/O error is a safe, retryable startup failure.
+    old_umask = os.umask(0o077)
     try:
-        parent_fd = os.open(os.path.dirname(key_dir) or ".", os.O_RDONLY)
+        os.mkdir(path, 0o700)
+    finally:
+        os.umask(old_umask)
+
+
+def _fsync_parent(parent: str, created: str) -> None:
+    """Sync ``parent`` so the entry of ``created`` inside it is durable.
+
+    Filesystems without directory fsync support (ENOTSUP/EINVAL) only
+    warn. Callers run this before anything is written into the created
+    entry, so a real I/O error is a safe, retryable startup failure.
+    """
+    try:
+        parent_fd = os.open(parent, os.O_RDONLY)
         try:
             os.fsync(parent_fd)
         finally:
             os.close(parent_fd)
     except OSError as e:
         if e.errno in (errno.ENOTSUP, errno.EINVAL):
-            logger.warning("could not fsync the parent of JWT signing key directory %s: %s", key_dir, e)
+            logger.warning("could not fsync %s (parent of %s): %s", parent, created, e)
         else:
             raise JwtKeyError(
-                f"cannot sync the parent of the JWT signing key directory {key_dir} ({e}). Nothing was written "
-                f"into the directory yet; restore storage health and restart to retry."
+                f"cannot sync {parent} (parent of {created}) ({e}). Nothing was written "
+                "into it yet; restore storage health and restart to retry."
             ) from e
+
+
+def _create_missing_path_components(path: str) -> None:
+    """Create the missing directories along ``path`` (a directory path).
+
+    Each created component gets mode 0700 by mechanism -- ``mkdir``
+    under a pinned umask -- and its entry is fsynced in its parent, the
+    same durability rule the signing directory itself follows, so a
+    crash cannot silently lose the working directory tree. Components
+    that already exist are left untouched: their mode is not tightened
+    and symlinks are followed, because the working directory may be a
+    legitimate symlinked mount, and an existing directory may hold
+    other content under a looser policy.
+    """
+    missing = []
+    current = path
+    while current and not os.path.lexists(current):
+        missing.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    if not missing:
+        return
+    with _UMASK_LOCK:
+        for component in reversed(missing):
+            try:
+                _mkdir_pinned(component)
+            except FileExistsError:
+                # A concurrent process created this component while we
+                # walked the path. Accept it if it is a directory; the
+                # signing-directory validation checks the final path.
+                if not os.path.isdir(component):
+                    raise
+            except OSError as e:
+                raise JwtKeyError(f"cannot create working directory component {component}: {e}") from e
+            _fsync_parent(os.path.dirname(component) or ".", component)
+
+
+def _validate_existing_key_dir(key_dir: str, dir_stat: os.stat_result) -> None:
+    """Validate a pre-existing signing-key directory for owner and mode.
+
+    Runs BEFORE any repair: the group/world policy applies to the
+    directory as it was found, so repairing first would launder a
+    group-accessible stranded directory into acceptance.
+    """
+    if dir_stat.st_uid != os.geteuid():
+        raise JwtKeyError(
+            f"JWT signing key directory {key_dir} is owned by uid {dir_stat.st_uid} but the verifier runs as "
+            f"uid {os.geteuid()}; its owner can replace the stored key and lock file, so the verifier must "
+            f"own the directory. Run: chown {os.geteuid()} {key_dir}"
+        )
+    mode = stat.S_IMODE(dir_stat.st_mode)
+    # The group/world check runs on the mode as found: repairing a
+    # stranded directory first would silently wipe the very group bits
+    # it is rejected for.
+    if mode & 0o077:
+        raise JwtKeyError(
+            f"JWT signing key directory {key_dir} must not be group/world accessible (mode {mode:o}); "
+            f"run: chmod 700 {key_dir}"
+        )
+    if not mode & 0o700:
+        # Owner bits entirely absent is the stranded-creation case (a
+        # umask-0777 creator, or a crash in an older release between
+        # its mkdir and chmod) -- the group and world bits were already
+        # rejected above, so this branch is exactly mode 000. A
+        # deliberately restricted directory that keeps ANY owner bit
+        # never gets here: its persist fails with the usual clear error
+        # instead.
+        try:
+            os.chmod(key_dir, 0o700)
+        except OSError as e:
+            raise JwtKeyError(f"cannot restore owner permissions on JWT signing key directory {key_dir}: {e}") from e
+
+
+def _prepare_key_dir(key_dir: str) -> None:
+    """Ensure the signing-key directory exists with mode 0700, owned by us,
+    and recorded durably in its parent.
+
+    Creation is a single atomic ``mkdir`` at the final path under a
+    pinned umask (0o077), so the mode is 0700 by mechanism: there is no
+    chmod window and no temporary directory. The umask pinning is
+    load-bearing -- the mode argument of ``mkdir`` is modified by the
+    process umask -- and must not be removed by a future cleanup. A
+    path that exists but is not a directory (a symlink or a file) is
+    rejected: ``os.path.isdir`` would follow a symlink and silently
+    accept unknown state. When two processes race to create the
+    directory, the loser's ``mkdir`` fails with EEXIST and validates
+    the winner's directory instead of clobbering it -- ``rename``
+    silently replaces an existing empty directory, which is the race
+    that motivated this design. Missing parent components (a working
+    directory that does not exist yet) are created per-component with
+    the same mode and durability rules. A pre-existing directory is
+    validated for owner and mode BEFORE any repair. A directory with
+    no owner permissions at all -- mode 000, a crash between the
+    creation and the chmod, or a umask-0777 creator -- is repaired via
+    that ownership, after passing the policy checks; a deliberately
+    restricted directory that keeps any owner bit is left alone. The
+    parent directory is synced on EVERY path, not just after creation:
+    a creator that died before its own sync leaves the entry's
+    durability unproven, and the next start must not treat directory
+    existence as proof of it.
+    """
+    try:
+        dir_stat = os.lstat(key_dir)
+    except FileNotFoundError:
+        dir_stat = None
+    except OSError as e:
+        raise JwtKeyError(f"cannot inspect JWT signing key directory {key_dir}: {e}") from e
+
+    if dir_stat is not None:
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            raise JwtKeyError(
+                f"JWT signing key directory path {key_dir} exists but is not a directory "
+                f"(mode {stat.S_IMODE(dir_stat.st_mode):o}); remove it or point the working directory elsewhere"
+            )
+        _validate_existing_key_dir(key_dir, dir_stat)
+    else:
+        parent = os.path.dirname(key_dir) or "."
+        _create_missing_path_components(parent)
+        with _UMASK_LOCK:
+            try:
+                _mkdir_pinned(key_dir)
+            except FileExistsError:
+                # Lost a creation race: the winner published the
+                # directory while we prepared the parent. Validate the
+                # winner's directory exactly like a pre-existing one.
+                try:
+                    race_stat = os.lstat(key_dir)
+                except OSError as e:
+                    raise JwtKeyError(f"cannot inspect JWT signing key directory {key_dir}: {e}") from e
+                if not stat.S_ISDIR(race_stat.st_mode):
+                    raise JwtKeyError(
+                        f"JWT signing key directory path {key_dir} exists but is not a directory "
+                        f"(mode {stat.S_IMODE(race_stat.st_mode):o}); remove it or point the working "
+                        "directory elsewhere"
+                    ) from None
+                _validate_existing_key_dir(key_dir, race_stat)
+            except OSError as e:
+                raise JwtKeyError(f"cannot create JWT signing key directory {key_dir}: {e}") from e
+    # Sync the parent so the directory entry itself is durable, on every
+    # path: the rename sync in _persist_key covers the key INSIDE this
+    # directory, not the entry of the directory in its parent. Running on
+    # every path also retries a creator's sync when it died before its
+    # own -- directory existence alone proves nothing about durability.
+    _fsync_parent(os.path.dirname(key_dir) or ".", key_dir)
 
 
 def _remove_temp_key_file(path: str) -> None:
