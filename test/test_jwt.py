@@ -727,6 +727,148 @@ class JwtKeyLifecycleTest(unittest.TestCase):
         resolved = resolve_signing_key(None, None, "ES256K", self.key_path)
         self.assertEqual(resolved.thumbprint(), jwk.thumbprint())
 
+    def test_fresh_directory_never_partially_initialized_under_hostile_umask(self):
+        # The directory is created by a single atomic mkdir under a pinned
+        # umask, so the mode is 0700 by mechanism: no chmod window, no
+        # temporary directory, regardless of the process umask. Under
+        # umask 0277 a naive mkdir(0o700) would yield 0500 -- this is the
+        # load-bearing oracle for the umask pinning.
+        old_umask = os.umask(0o277)
+        self.addCleanup(os.umask, old_umask)
+        path = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        generate_signing_key("ES256", persist_path=path)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        self.assertTrue(os.path.exists(path))
+        # there is no temp-directory stage at all; keep the property
+        # pinned so a future rewrite cannot reintroduce one
+        leftovers = [n for n in os.listdir(self.tmp_dir) if n.startswith(".signing.tmp.")]
+        self.assertEqual(leftovers, [])
+
+    def test_concurrent_directory_creation_reuses_winner(self):
+        # Two processes can race to create signing/. mkdir is atomic: the
+        # loser gets EEXIST and must validate the winner's directory and
+        # proceed to the lock -- not crash, and not clobber it (rename()
+        # would have silently replaced the winner's empty directory, the
+        # race that forced the direct-mkdir design). The deterministic
+        # variant of this race is covered by
+        # test_directory_creation_race_loser_validates_winner; this test
+        # exercises the real scheduling.
+        path = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def resolve():
+            barrier.wait()
+            try:
+                resolve_signing_key(None, None, "ES256", path)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                errors.append(e)
+
+        threads = [threading.Thread(target=resolve) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        # no temp-dir stage exists to leak
+        leftovers = [n for n in os.listdir(self.tmp_dir) if n.startswith(".signing.tmp.")]
+        self.assertEqual(leftovers, [])
+
+    def test_directory_creation_race_loser_validates_winner(self):
+        # Deterministic injection of the creation race: the patched mkdir
+        # plays the winner (publishing the directory) and then raises
+        # FileExistsError, so the resolver takes the loser path. It must
+        # validate the winner's directory and proceed -- not abort, not
+        # replace it.
+        path = os.path.join(self.tmp_dir, "signing", "jwt_signing_key.pem")
+        key_dir = os.path.dirname(path)
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(p, mode=0o777, *, dir_fd=None):
+            if p == key_dir:
+                real_mkdir(p, 0o700)
+                raise FileExistsError(errno.EEXIST, "lost the race", p)
+            return real_mkdir(p, mode, dir_fd=dir_fd)
+
+        with patch("keylime.jwt.os.mkdir", side_effect=racing_mkdir):
+            generate_signing_key("ES256", persist_path=path)
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(stat.S_IMODE(os.stat(key_dir).st_mode), 0o700)
+
+    def test_symlink_at_key_dir_rejected(self):
+        # A symlink at the signing-directory path is not followed: isdir()
+        # would resolve it and silently accept unknown state behind the
+        # link.
+        real_dir = os.path.join(self.tmp_dir, "real-signing")
+        os.mkdir(real_dir, 0o700)
+        link = os.path.join(self.tmp_dir, "signing")
+        os.symlink(real_dir, link)
+        path = os.path.join(link, "jwt.pem")
+        with self.assertRaises(JwtKeyError) as ctx:
+            generate_signing_key("ES256", persist_path=path)
+        self.assertIn("not a directory", str(ctx.exception))
+        self.assertFalse(os.path.exists(path))
+
+    def test_regular_file_at_key_dir_rejected(self):
+        # A regular file where the signing directory should be is a clear
+        # misconfiguration, reported as such rather than as a permissions
+        # accident.
+        key_dir = os.path.join(self.tmp_dir, "signing")
+        with open(key_dir, "w", encoding="utf-8") as f:
+            f.write("not a directory")
+        path = os.path.join(key_dir, "jwt.pem")
+        with self.assertRaises(JwtKeyError) as ctx:
+            generate_signing_key("ES256", persist_path=path)
+        self.assertIn("not a directory", str(ctx.exception))
+
+    def test_missing_work_dir_tree_created_private(self):
+        # A working directory that does not exist yet (custom KEYLIME_DIR
+        # plus an external database leaves nothing else to create it) is
+        # built component by component, each with mode 0700 by mechanism
+        # under the pinned umask -- the previous makedirs left
+        # intermediate components at the default mode and failed outright
+        # when the parent was missing at mkdtemp time.
+        old_umask = os.umask(0o027)
+        self.addCleanup(os.umask, old_umask)
+        work_dir = os.path.join(self.tmp_dir, "var", "lib", "keylime")
+        path = os.path.join(work_dir, "signing", "jwt.pem")
+        generate_signing_key("ES256", persist_path=path)
+        for component in (
+            os.path.join(self.tmp_dir, "var"),
+            os.path.join(self.tmp_dir, "var", "lib"),
+            work_dir,
+            os.path.join(work_dir, "signing"),
+        ):
+            self.assertEqual(stat.S_IMODE(os.stat(component).st_mode), 0o700)
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_race_with_file_at_missing_component_reports_key_error(self):
+        # A racing process that creates a FILE where a missing working
+        # directory component was about to be created must surface as
+        # the documented JwtKeyError, not a raw FileExistsError: the
+        # bare re-raise in the FileExistsError handler is never seen
+        # by its sibling OSError handler, and nothing up the call
+        # chain wraps it either. The race is exercised by planting the
+        # file before the walk reaches that component.
+        work_dir = os.path.join(self.tmp_dir, "var", "lib", "keylime")
+        path = os.path.join(work_dir, "signing", "jwt.pem")
+
+        def _race_like_creator(component):
+            # Simulate the racing process: the component appears as a
+            # regular file between the lexists walk and the mkdir.
+            with open(component, "w", encoding="utf-8") as f:
+                f.write("not a directory")
+            raise FileExistsError(component)
+
+        with patch("keylime.jwt._mkdir_pinned", side_effect=_race_like_creator):
+            with self.assertRaises(JwtKeyError) as ctx:
+                generate_signing_key("ES256", persist_path=path)
+        self.assertIn("cannot create working directory component", str(ctx.exception))
+        self.assertIn("not a directory", str(ctx.exception))
+
     def test_persisted_file_permissions(self):
         generate_signing_key("ES256", persist_path=self.key_path)
         mode = stat.S_IMODE(os.stat(self.key_path).st_mode)
