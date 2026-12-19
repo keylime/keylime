@@ -622,6 +622,26 @@ class TestAttestationModel(unittest.TestCase):
             self.assertIn("evidence", result)
             self.assertIn("system_info", result)
             self.assertEqual(result["evaluation"], "pass")
+            self.assertNotIn("failure_reason", result)
+
+    def test_render_state_includes_failure_reason_when_failed(self):
+        """Test that render_state includes failure_reason for failed attestations"""
+        attestation = Attestation.empty()
+        attestation.stage = "verification_complete"
+        attestation.evaluation = "fail"
+        attestation.failure_reason = "policy_violation"
+        attestation.capabilities_received_at = datetime(2025, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+        attestation.system_info = SystemInfo.empty()
+
+        evidence = EvidenceItem.empty()
+        evidence.agent_id = "test"
+        evidence.attestation_index = 0
+        with patch.object(evidence, "render_state", return_value={"state": "verified"}):
+            attestation.evidence.add(evidence)  # pylint: disable=no-member
+
+            result = attestation.render_state()
+
+            self.assertEqual(result["failure_reason"], "policy_violation")
 
     def test_commit_changes_with_evidence(self):
         """Test that commit_changes method can be called and iterates evidence"""

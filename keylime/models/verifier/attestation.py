@@ -218,6 +218,10 @@ class Attestation(PersistableModel):
 
     def render_state(self):
         output = self.render(["stage", "evaluation"])
+
+        if self.failure_reason:
+            output |= self.render(["failure_reason"])
+
         output["evidence"] = [item.render_state() for item in self.evidence]
         output["system_info"] = self.system_info.render()
         output |= self._render_timestamps()
