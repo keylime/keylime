@@ -13,6 +13,7 @@ from unittest.mock import patch
 # Importing example registers the "example" policy (and accept-all / reject-all
 # are registered at module load time in policies.py itself).
 import keylime.mba.elchecking.example  # noqa: F401  # pylint: disable=unused-import
+from keylime.common.algorithms import Hash
 from keylime.mba.elchecking import policies as mb_policies
 from keylime.mba.elchecking import tests as mb_tests
 from keylime.tpm.tpm_main import Tpm
@@ -69,3 +70,31 @@ class TestMbPcrsToCheck(unittest.TestCase):
         finally:
             # Clean up the temporary test registration.
             mb_policies.unregister("_test_single_pcr")
+
+
+class TestEvTestsWithoutSm3Backend(unittest.TestCase):
+    """Regression tests for EV_SEPARATOR/EV_EFI_ACTION test construction.
+
+    The elchecking tests hash with every Hash enum member when compiled.
+    On systems whose OpenSSL build disables sm3 (e.g. Fedora 45 / ELN),
+    hashing with sm3 raises ValueError, which used to make every
+    'example' policy evaluation fail with
+    "policy evaluation failed: unsupported hash algorithm sm3".
+    """
+
+    def test_ev_tests_construct_without_sm3(self) -> None:
+        with patch.dict("keylime.common.algorithms._backend_supported_cache", {"sm3_256": False}, clear=True):
+            # Must not raise
+            separator_test = mb_tests.EvSeperatorTest()
+            efi_action_test = mb_tests.EvEfiActionTest(4)
+
+            # A valid EV_SEPARATOR event must still pass the test,
+            # even without sm3 digests in the expected set.
+            event = {
+                "PCRIndex": 0,
+                "EventType": "EV_SEPARATOR",
+                "Event": "00000000",
+                "Digests": [{"AlgorithmId": "sha256", "Digest": Hash.SHA256.hash(bytes.fromhex("00000000")).hex()}],
+            }
+            self.assertEqual(separator_test.why_not({}, event), "")
+            self.assertNotEqual(efi_action_test.why_not({}, event), "")

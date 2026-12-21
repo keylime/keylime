@@ -661,6 +661,11 @@ class EvSeperatorTest(Or):
             event_test = FieldTest("Event", StringEqual(value))
             digests = {}
             for hash_alg in Hash:
+                if not hash_alg.is_backend_supported():
+                    # Skip algorithms the crypto backend cannot hash with
+                    # (e.g. sm3 with OpenSSL builds that disable it);
+                    # digests for those algorithms cannot be produced anyway.
+                    continue
                 digests[str(hash_alg)] = hash_alg.hash(val_bytes).hex()
             tests.append(And(event_test, DigestTest(digests)))
         super().__init__(*tests)
@@ -691,6 +696,11 @@ class EvEfiActionTest(Test):
             event_test = FieldTest("Event", StringEqual(value))
             digests = {}
             for hash_alg in Hash:
+                if not hash_alg.is_backend_supported():
+                    # Skip algorithms the crypto backend cannot hash with
+                    # (e.g. sm3 with OpenSSL builds that disable it);
+                    # digests for those algorithms cannot be produced anyway.
+                    continue
                 digests[str(hash_alg)] = hash_alg.hash(value.encode()).hex()
             tests.append(And(event_test, DigestTest(digests)))
         self.test = Or(*tests)

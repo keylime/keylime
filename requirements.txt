@@ -3,7 +3,7 @@
 # Once an enhancement has been merged, the package needs to be added to the installer.sh, the CI Docker images and issues should be raised on
 # keylime/keylime-rpm keylime/keylime-deb and the keylime ansible installer
 
-cryptography>=3.3.2 # BSD/Apache-2.0
+cryptography>=42.0.0 # BSD/Apache-2.0
 tornado>=5.0.2 # Apache-2.0
 pyzmq>=14.4 # LGPL+BSD
 pyyaml>=3.11 # MIT
@@ -24,3 +24,7 @@ jinja2>=3.0.0 # BSD
 # as well as NotRequired on Python < 3.11
 typing-extensions>=4.0.1 ; python_version < '3.11' #PSF-2.0
 jsonschema>=2.6.0 # MIT
+# jwcrypto is used for JWT signing of attestation results (enhancement-133);
+# 1.5.7 is the floor so fresh installs cannot resolve an earlier 1.5.x
+# release that later security fixes addressed
+jwcrypto>=1.5.7 # LGPL-3.0-or-later

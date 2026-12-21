@@ -1,6 +1,6 @@
 import enum
 import hashlib
-from typing import Any, List, cast
+from typing import Any, Dict, List, cast
 
 
 def is_accepted(algorithm: str, accepted: List[Any]) -> bool:
@@ -36,6 +36,10 @@ _HASH_SIZES = {
     "sm3_256": 256,
 }
 
+# Cache of hash algorithms supported by the crypto backend, so that the
+# probe below runs at most once per algorithm and per process.
+_backend_supported_cache: Dict[str, bool] = {}
+
 
 class Hash(str, enum.Enum):
     # Names compatible with tpm2-tools (man/common/alg.md)
@@ -53,10 +57,28 @@ class Hash(str, enum.Enum):
             return False
         return True
 
+    @property
+    def _hashlib_name(self) -> str:
+        # Translate from tpm2-tools name into hashlib.new() name
+        return "sm3" if self.value == "sm3_256" else self.value
+
     def __hashfn(self, data: bytes) -> Any:
-        # Translate from tmp2-tools name into hashlib.new() name
-        alg = "sm3" if self.value == "sm3_256" else self.value
-        return hashlib.new(alg, data)
+        return hashlib.new(self._hashlib_name, data)
+
+    def is_backend_supported(self) -> bool:
+        """Check whether the algorithm can be used for actual hashing
+
+        An algorithm can be recognized (see _HASH_SIZES) but still be
+        unusable for hashing when it is not enabled in the crypto backend
+        (e.g. sm3 with OpenSSL builds that disable it).
+        """
+        if self.value not in _backend_supported_cache:
+            try:
+                hashlib.new(self._hashlib_name)
+                _backend_supported_cache[self.value] = True
+            except ValueError:
+                _backend_supported_cache[self.value] = False
+        return _backend_supported_cache[self.value]
 
     def hash(self, data: bytes) -> bytes:
         return cast(bytes, self.__hashfn(data).digest())
@@ -81,8 +103,7 @@ class Hash(str, enum.Enum):
         :return: str, the hex digest of the specified file
         """
         _BUFFER_SIZE = 65535
-        alg = "sm3" if self.value == "sm3_256" else self.value
-        hasher = hashlib.new(alg)
+        hasher = hashlib.new(self._hashlib_name)
         with open(filepath, "rb") as f:
             while True:
                 data = f.read(_BUFFER_SIZE)

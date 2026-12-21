@@ -458,6 +458,26 @@ Common Options (Both Models)
       - ``10``
       - 2.6
       - ``KEYLIME_VERIFIER_SHUTDOWN_DRAIN_TIMEOUT``
+    * - ``jwt_signing_key``
+      - (empty)
+      - 2.6
+      - ``KEYLIME_VERIFIER_JWT_SIGNING_KEY``
+    * - ``jwt_signing_key_password``
+      - (empty)
+      - 2.6
+      - ``KEYLIME_VERIFIER_JWT_SIGNING_KEY_PASSWORD``
+    * - ``jwt_signing_algorithm``
+      - ``ES256``
+      - 2.6
+      - ``KEYLIME_VERIFIER_JWT_SIGNING_ALGORITHM``
+    * - ``jwt_issuer``
+      - (empty)
+      - 2.6
+      - ``KEYLIME_VERIFIER_JWT_ISSUER``
+    * - ``jwt_expiration_seconds``
+      - ``300``
+      - 2.6
+      - ``KEYLIME_VERIFIER_JWT_EXPIRATION_SECONDS``
 
 Pull Model Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1135,7 +1155,10 @@ Configuration Version History
     * - 2.5
       - **Push model support**: Added ``mode``, ``challenge_lifetime``, ``verification_timeout``, session rate limiting and lifetime options for verifier; ``verifier_url``, ``agent_data_path``, TLS validation, exponential backoff options for agent. Added ``authorization_provider`` and ``cert_subject_alternative_names`` for verifier and registrar
     * - 2.6
-      - Added ``shutdown_drain_timeout`` for verifier graceful shutdown
+      - Added ``shutdown_drain_timeout`` for verifier graceful shutdown; added JWT signing
+        options for the v3 evidence verification API (``jwt_signing_key``,
+        ``jwt_signing_key_password``, ``jwt_signing_algorithm``, ``jwt_issuer``,
+        ``jwt_expiration_seconds``)
 
 For detailed information on all configuration options for each component, refer
 to the configuration files in ``/etc/keylime/`` and their inline documentation.

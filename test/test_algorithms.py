@@ -1,6 +1,8 @@
+import hashlib
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from keylime.common.algorithms import Encrypt, Hash, Key, Sign, is_accepted
 
@@ -67,6 +69,34 @@ class TestHash(unittest.TestCase):
 
         for c in test_cases:
             self.assertEqual(Hash(c["hash"]).get_hex_size(), c["len"])
+
+    def test_is_backend_supported(self):
+        # hashlib.new() only raises ValueError for unsupported algorithms
+        def _raise_value_error(alg, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise ValueError(f"unsupported hash algorithm {alg}")
+
+        with mock.patch.dict("keylime.common.algorithms._backend_supported_cache", clear=True):
+            # Derive the expectation from the actual crypto backend, so the
+            # test is also portable to platforms where sm3 is disabled
+            # (e.g. OpenSSL builds used on Fedora 45 / ELN)
+            for hash_alg in Hash:
+                alg = "sm3" if hash_alg.value == "sm3_256" else hash_alg.value
+                try:
+                    hashlib.new(alg)
+                    expected = True
+                except ValueError:
+                    expected = False
+                self.assertEqual(hash_alg.is_backend_supported(), expected)
+
+        # Simulate a crypto backend that has sm3 disabled (e.g. OpenSSL
+        # builds used on Fedora 45 / ELN)
+        with mock.patch.dict("keylime.common.algorithms._backend_supported_cache", clear=True):
+            with mock.patch("keylime.common.algorithms.hashlib.new", side_effect=_raise_value_error):
+                for hash_alg in Hash:
+                    self.assertFalse(hash_alg.is_backend_supported())
+            # the result is cached and stays stable once probed
+            for hash_alg in Hash:
+                self.assertFalse(hash_alg.is_backend_supported())
 
     def test_file_digest(self):
         contents = "x" * (1024 * 1024)
