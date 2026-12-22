@@ -3,7 +3,7 @@ import json
 import re
 from functools import wraps
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, TypeAlias, Union
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, TypeAlias, TypeVar, Union
 
 from tornado.escape import parse_qs_bytes
 from tornado.httputil import parse_body_arguments
@@ -28,6 +28,12 @@ JSONConvertible: TypeAlias = Union[str, int, float, bool, None, "JSONObjectConve
 JSONObjectConvertible: TypeAlias = Mapping[str, JSONConvertible]
 JSONArrayConvertible: TypeAlias = Sequence[JSONConvertible]  # pyright: ignore[reportInvalidTypeForm]
 Params: TypeAlias = Mapping[str, Union[str, bytes, Sequence[str | bytes], JSONObjectConvertible, JSONArrayConvertible]]
+
+# The type of a Controller subclass, for __new__'s annotations: the
+# anti-direct-instantiation guard must keep __new__ a staticmethod, and
+# a bound TypeVar is what lets type checkers see the subclass (and its
+# actions) instead of the declared base return.
+_ControllerT = TypeVar("_ControllerT", bound="Controller")
 
 
 class Controller:
@@ -233,7 +239,9 @@ class Controller:
         return (body_out, content_type_out)
 
     @staticmethod
-    def __new__(cls, action_handler: "ActionHandler", *args: Any, **kwargs: Any) -> "Controller":
+    def __new__(
+        cls: type["_ControllerT"], action_handler: "ActionHandler", *args: Any, **kwargs: Any
+    ) -> "_ControllerT":
         if cls is Controller:
             raise TypeError("Only children of the Controller class may be instantiated")
         return super(Controller, cls).__new__(cls, *args, **kwargs)
