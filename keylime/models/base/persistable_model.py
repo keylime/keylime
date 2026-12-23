@@ -414,6 +414,9 @@ class PersistableModel(BasicModel, metaclass=PersistableModelMeta):  # pylint: d
             if session:
                 return
 
+        # Mark changes as committed, including changes to virtual fields (only if DB query succeeds)
+        super().commit_changes()
+
         # Mark changes to any inline embedded records as committed also
         for embed in type(self).embeds_inline_associations.values():
             embed_record_set = embed.get_record_set(self)
