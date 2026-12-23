@@ -674,7 +674,7 @@ class TestAuthSessionPopAlgorithmsForAk(unittest.TestCase):
         return agent
 
     def _call(self, agent):
-        return AuthSession._pop_algorithms_for_ak(agent, "sha256", "rsassa")
+        return AuthSession._pop_algorithms_for_ak(agent, "sha256", "rsassa")  # pylint: disable=protected-access
 
     def test_ecc_ak_without_scheme_selects_ecdsa(self):
         agent = self._ak(ec.generate_private_key(ec.SECP256R1()).public_key())
