@@ -412,6 +412,35 @@ class Tpm:
                 pcr_set &= relevant
         return pcr_set
 
+    @staticmethod
+    def required_pcrs(
+        tpm_policy: Dict[str, Any],
+        runtime_policy: Optional[RuntimePolicyType],
+        mb_policy: Optional[str],
+        mb_policy_name: str,
+    ) -> Set[int]:
+        """Return the PCRs that must be in the quote: the requested ones (mask), the IMA PCR for a non-empty runtime
+        policy, and the measured boot PCRs for a non-empty measured boot policy."""
+        pcrs: Set[int] = set()
+
+        mask = tpm_policy.get("mask")
+        if mask:
+            mask_int = int(mask, 0) if isinstance(mask, str) else int(mask)
+            pcrs.update(pcr for pcr in range(24) if mask_int & (1 << pcr))
+
+        if ima.requires_ima(runtime_policy):
+            pcrs.add(config.IMA_PCR)
+
+        if mb_policy:
+            try:
+                mb_policy_is_nonempty = bool(json.loads(mb_policy))
+            except Exception:
+                mb_policy_is_nonempty = False
+            if mb_policy_is_nonempty:
+                pcrs.update(Tpm.mb_pcrs_to_check(mb_policy_name))
+
+        return pcrs
+
     def check_pcrs(
         self,
         agentAttestState: Optional[AgentAttestState],
@@ -462,6 +491,21 @@ class Tpm:
             logger.info("PCR(s) %s from bank '%s' found in TPM quote for agent '%s'", pcrf, hash_alg.value, agent_id)
         else:
             logger.error("No PCRs from bank '%s' found in TPM quote for agent '%s'", hash_alg.value, agent_id)
+
+        # Omitting a PCR must not skip the verification of a policy (e.g. IMA)
+        required_pcrs = Tpm.required_pcrs(tpm_policy_dict, runtime_policy, mb_policy, mb_policy_name)
+        missing_required = sorted(required_pcrs - pcr_nums)
+        if missing_required:
+            logger.error(
+                "PCR(s) %s requested or required by policy are missing in the quote (from agent %s)",
+                keylime_logging.list_items(missing_required),  # type: ignore[no-untyped-call]
+                agent_id,
+            )
+            failure.add_event(
+                "missing_required_pcrs",
+                {"context": "PCRs requested or required by policy are missing in quote", "data": missing_required},
+                True,
+            )
 
         # If additional data is provided, check its presence in the data PCR (defined by config.TPM_DATA_PCR)
         if data is not None and not skip_data_pcr_check:
