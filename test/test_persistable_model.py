@@ -15,6 +15,7 @@ import unittest
 
 from sqlalchemy import asc, create_engine, desc
 from sqlalchemy.orm import registry
+from sqlalchemy.schema import DefaultClause
 
 from keylime.models.base import Integer, PersistableModel, String, db_manager
 from keylime.models.base.errors import QueryInvalid
@@ -366,6 +367,45 @@ class TestPersistableModelWithAssociations(unittest.TestCase):
         self.assertEqual(parent.id, 1)  # type: ignore[attr-defined]
         self.assertEqual(parent.name, "Parent1")  # type: ignore[attr-defined]
         # pylint: enable=no-member
+
+
+class ColumnKwargsItem(PersistableModel):
+    """Model that passes column_kwargs to cls._field (regression test)"""
+
+    @classmethod
+    def _schema(cls):
+        cls._persist_as("column_kwargs_items")
+        cls._id("id", Integer)
+        cls._field(  # pylint: disable=unexpected-keyword-arg
+            "count", Integer, nullable=True, column_kwargs={"default": 0, "server_default": "0"}
+        )
+
+
+class TestColumnKwargs(unittest.TestCase):
+    """Regression tests for column_kwargs passed to cls._field"""
+
+    @classmethod
+    def setUpClass(cls):
+        """Set up database schema once for all tests"""
+        # pylint: disable=protected-access
+        if not db_manager._engine:
+            db_manager._engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+            db_manager._registry = registry()
+            db_manager._service = "test"
+        # pylint: enable=protected-access
+
+        ColumnKwargsItem.process_schema()
+
+    def test_field_with_column_kwargs_processes_schema(self):
+        """Passing column_kwargs to cls._field must not raise TypeError."""
+        # Before the fix, _make_field forwarded column_kwargs twice and schema processing
+        # raised "got multiple values for keyword argument 'column_kwargs'".
+        ColumnKwargsItem.process_schema()
+
+        column = ColumnKwargsItem.db_table.c["count"]
+        server_default = column.server_default
+        assert isinstance(server_default, DefaultClause)
+        self.assertEqual(server_default.arg, "0")
 
 
 if __name__ == "__main__":
