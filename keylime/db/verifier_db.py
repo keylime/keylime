@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, ForeignKey, Integer, LargeBinary, PickleType, String, Text, schema
+from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, Integer, LargeBinary, PickleType, String, Text, schema
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 
@@ -53,6 +53,7 @@ class VerfierMain(Base):
     tpm_clockinfo = Column(JSONPickleType(pickler=JSONPickler))
     accept_attestations = Column(Boolean)
     consecutive_attestation_failures = Column(Integer, nullable=True)
+    enrollment_generation = Column(BigInteger, nullable=False, server_default="0")
 
 
 class VerifierAllowlist(Base):

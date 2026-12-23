@@ -370,55 +370,8 @@ class TestSessionContextExecution(unittest.TestCase):
 class TestStoreAttestationStateExecution(unittest.TestCase):
     """Test actual execution of store_attestation_state() using SQLAlchemy 2.0 API.
 
-    These tests execute the modified store_attestation_state() function to ensure
-    it uses session.get() instead of deprecated query().get().
+    The database-backed behaviour is covered in test_cloud_verifier_tornado.py.
     """
-
-    @patch("keylime.cloud_verifier_tornado.session_context")
-    @patch("keylime.cloud_verifier_tornado.logger")
-    def test_store_attestation_state_executes_with_session_get(self, _mock_logger, mock_session_context):
-        """Verify store_attestation_state() executes and uses session.get()."""
-        from keylime.cloud_verifier_tornado import (  # pylint: disable=import-outside-toplevel
-            AgentAttestState,
-            store_attestation_state,
-        )
-
-        # Create mock session
-        mock_session = MagicMock()
-        mock_session_context.return_value.__enter__.return_value = mock_session
-        mock_session_context.return_value.__exit__.return_value = None
-
-        # Create mock agent from database
-        mock_agent = MagicMock()
-        mock_session.get.return_value = mock_agent
-
-        # Create mock attestation state
-        mock_state = MagicMock(spec=AgentAttestState)
-        # Set both attribute and method for agent_id (code uses both)
-        mock_state.agent_id = "test_agent_123"
-        mock_state.get_agent_id.return_value = "test_agent_123"
-        mock_state.get_boottime.return_value = 12345
-        mock_state.get_next_ima_ml_entry.return_value = 100
-        mock_state.get_ima_pcrs.return_value = {10: "abc123"}
-        mock_ima_keyrings = MagicMock()
-        mock_ima_keyrings.to_json.return_value = '{"keyrings": []}'
-        mock_state.get_ima_keyrings.return_value = mock_ima_keyrings
-
-        # Execute store_attestation_state
-        store_attestation_state(mock_state)
-
-        # Verify session.get() was called with correct arguments (SQLAlchemy 2.0 API)
-        mock_session.get.assert_called_once_with(VerfierMain, "test_agent_123")
-
-        # Verify attributes were set
-        self.assertEqual(mock_agent.boottime, 12345)
-        self.assertEqual(mock_agent.next_ima_ml_entry, 100)
-        self.assertEqual(mock_agent.ima_pcrs, [10])
-        self.assertEqual(mock_agent.pcr10, "abc123")
-        self.assertEqual(mock_agent.learned_ima_keyrings, '{"keyrings": []}')
-
-        # Verify session.add was called
-        mock_session.add.assert_called_once_with(mock_agent)
 
     @patch("keylime.cloud_verifier_tornado.session_context")
     @patch("keylime.cloud_verifier_tornado.logger")
@@ -431,11 +384,11 @@ class TestStoreAttestationStateExecution(unittest.TestCase):
             store_attestation_state,
         )
 
-        # Create mock session that raises exception
+        # Create mock session that raises exception on query
         mock_session = MagicMock()
         mock_session_context.return_value.__enter__.return_value = mock_session
         mock_session_context.return_value.__exit__.return_value = None
-        mock_session.get.side_effect = SQLAlchemyError("Database error")
+        mock_session.query.side_effect = SQLAlchemyError("Database error")
 
         # Create mock attestation state
         mock_state = MagicMock(spec=AgentAttestState)
@@ -574,48 +527,16 @@ class TestSQLAlchemy20APIUsage(unittest.TestCase):
             source = f.read()
 
         # Look for the SQLAlchemy 2.0 pattern: session.get(Model, id)
-        # This should appear in store_attestation_state() and AgentsHandler.delete()
+        # This should appear in AgentsHandler.delete()
         modern_pattern = r"session\.get\(VerfierMain,"
 
         matches = re.findall(modern_pattern, source)
 
-        # We expect at least 2 occurrences (store_attestation_state and AgentsHandler.delete)
         self.assertGreaterEqual(
             len(matches),
-            2,
-            f"Expected at least 2 uses of session.get(VerfierMain, ...) in cloud_verifier_tornado.py, "
+            1,
+            f"Expected at least 1 use of session.get(VerfierMain, ...) in cloud_verifier_tornado.py, "
             f"found {len(matches)}. The SQLAlchemy 2.0 API should be used instead of deprecated Query.get().",
-        )
-
-    def test_store_attestation_state_uses_session_get(self):
-        """Verify store_attestation_state() uses session.get() not query().get()."""
-        # Read the source code
-        verifier_tornado_path = os.path.join(os.path.dirname(__file__), "..", "keylime", "cloud_verifier_tornado.py")
-
-        with open(verifier_tornado_path, encoding="utf-8") as f:
-            source = f.read()
-
-        # Find the store_attestation_state function
-        pattern = r"def store_attestation_state\(.*?\):(.*?)(?=\ndef |\Z)"
-        match = re.search(pattern, source, re.DOTALL)
-
-        self.assertIsNotNone(match, "store_attestation_state function not found")
-        assert match is not None
-
-        function_body = match.group(1)
-
-        # Should use session.get(VerfierMain, ...)
-        self.assertIn(
-            "session.get(VerfierMain,",
-            function_body,
-            "store_attestation_state should use session.get(VerfierMain, id) per SQLAlchemy 2.0 API",
-        )
-
-        # Should NOT use deprecated session.query().get()
-        self.assertNotIn(
-            ".query(VerfierMain).get(",
-            function_body,
-            "store_attestation_state should not use deprecated query().get() method",
         )
 
 
