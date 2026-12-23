@@ -82,8 +82,8 @@ Essentials:
   Alternative Names: a URI SAN is used verbatim (a URI SAN is explicit identity intent,
   e.g. a SPIFFE ID), otherwise a usable DNS SAN becomes ``https://<host>:<https_port>``
   (FQDNs preferred over short hostnames; the ``localhost`` domain is never used), and
-  an IP SAN is the last resort (unspecified and link-local addresses are skipped;
-  loopback addresses are never used as an issuer, including their IPv4-embedded spellings:
+  an IP SAN is the last resort (unspecified, link-local, multicast and reserved
+  addresses are skipped; loopback addresses are never used as an issuer, including their IPv4-embedded spellings:
   mapped, IPv4-compatible, and NAT64).
   A certificate that yields no usable issuer does not stop the verifier while nothing
   consumes signed results: startup proceeds with a warning, and signing is refused

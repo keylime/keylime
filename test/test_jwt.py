@@ -1686,6 +1686,27 @@ class DeriveIssuerTest(unittest.TestCase):
         issuer = derive_issuer(self._cert(ip_addresses=["64:ff9b::192.168.1.10"]), 8881)
         self.assertEqual(issuer, "https://[64:ff9b::c0a8:10a]:8881")
 
+    def test_ip_san_multicast_and_reserved_skipped(self):
+        # Multicast addresses name groups, not hosts, and the reserved
+        # ranges (broadcast included) cannot identify an individual
+        # endpoint -- neither is an identity. Checked on the embedded
+        # IPv4 form too, so a NAT64 spelling of a multicast address
+        # is skipped the same way.
+        for address in (
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "240.0.0.1",
+            "ff02::1",
+            "64:ff9b::224.0.0.1",
+        ):
+            with self.subTest(address=address):
+                with self.assertRaises(JwtSigningError):
+                    derive_issuer(self._cert(ip_addresses=[address]), 8881)
+        # A usable unicast behind a skipped entry still wins.
+        issuer = derive_issuer(self._cert(ip_addresses=["224.0.0.1", "192.168.1.10"]), 8881)
+        self.assertEqual(issuer, "https://192.168.1.10:8881")
+
     def test_ip_san_unspecified_skipped(self):
         # 0.0.0.0 / :: carry no identity at all.
         with self.assertRaises(JwtSigningError):

@@ -906,7 +906,9 @@ def derive_issuer(certificate: x509.Certificate, port: int) -> str:
     explicit ``jwt_issuer`` or a URI SAN), and IPv6 spellings that
     embed an IPv4 address -- mapped, IPv4-compatible, NAT64 -- are
     classified against both forms so the rule holds across the
-    supported Python range. A certificate whose only SANs are
+    supported Python range. Unspecified, link-local, multicast and
+    reserved addresses are skipped for the same reason. A certificate
+    whose only SANs are
     loopback fails like any other with no usable SAN: JwtSigningError
     is raised with a remediation naming ``jwt_issuer``. The ``port`` is
     validated here as every issuer value is validated at the point
@@ -1043,6 +1045,16 @@ def derive_issuer(certificate: x509.Certificate, port: int) -> str:
             # 169.254/16, fe80::/10 -- on-link only, and an IPv6
             # link-local URL without a zone ID is not even
             # dereferenceable. Not an identity.
+            continue
+        # Multicast and reserved classification runs on the embedded
+        # IPv4 form when one exists: the NAT64 prefix itself sits in
+        # the IANA special-purpose registry, and it is the embedded
+        # address that carries the identity, not the translation
+        # prefix. 224/4 and ff00::/8 name groups rather than hosts;
+        # the broadcast address and the reserved ranges cannot
+        # identify an individual endpoint.
+        classify = candidates[-1]
+        if classify.is_multicast or classify.is_reserved:
             continue
         return f"https://[{ip_san}]:{port}" if ip_san.version == 6 else f"https://{ip_san}:{port}"
 
