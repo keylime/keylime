@@ -447,6 +447,22 @@ def get_tpm2b_public_object_attributes(public: bytes) -> int:
     return cast(int, attrs)
 
 
+def get_tpm2b_public_sign_scheme(public: bytes) -> Tuple[int, int]:
+    """Return the (scheme, hash algorithm) set in the template of a TPM2B_PUBLIC signing key.
+
+    Both values are TPM_ALG_NULL when the key does not restrict its signature scheme.
+    """
+    (public, _) = _extract_tpm2b(public)
+    (_, parms) = _extract_tpm2b(public[8:])
+    (sym_alg,) = struct.unpack(">H", parms[0:2])
+    offset = 2 if sym_alg == TPM2_ALG_NULL else 6
+    (scheme_alg,) = struct.unpack(">H", parms[offset : offset + 2])
+    if scheme_alg == TPM2_ALG_NULL:
+        return (TPM2_ALG_NULL, TPM2_ALG_NULL)
+    (hash_alg,) = struct.unpack(">H", parms[offset + 2 : offset + 4])
+    return (scheme_alg, hash_alg)
+
+
 def get_tpm2b_public_symkey_params(
     public: bytes,
 ) -> Tuple[int, int]:

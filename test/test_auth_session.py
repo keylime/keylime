@@ -1,9 +1,12 @@
 """Unit tests for AuthSession helper methods."""
 
 import base64
+import struct
 import unittest
 from datetime import timedelta
 from unittest.mock import MagicMock, PropertyMock, patch
+
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from keylime.crypto import generate_session_token, generate_token_salt, hash_token_for_storage
 from keylime.models.base.types import Timestamp
@@ -636,6 +639,77 @@ class TestAuthSessionReceivePop(unittest.TestCase):
         mock_session._add_error.assert_called_with(  # pylint: disable=protected-access
             "authentication_provided", "must include at least one authentication method"
         )
+
+
+class TestAuthSessionPopAlgorithmsForAk(unittest.TestCase):
+    """Test that the expected PoP algorithms follow the agent's registered AK"""
+
+    NULL = 0x0010
+
+    @staticmethod
+    def _tpm2b(data):
+        return struct.pack(">H", len(data)) + data
+
+    def _ak(self, key, scheme=None, hash_alg=None):
+        """Build a TPM2B_PUBLIC for the given key with an optional scheme and hash in its template."""
+        sign_parms = struct.pack(">HH", self.NULL, scheme or self.NULL) + (
+            struct.pack(">H", hash_alg) if scheme else b""
+        )
+        if isinstance(key, ec.EllipticCurvePublicKey):
+            nums = key.public_numbers()
+            size = (key.curve.key_size + 7) // 8
+            curve_id = {"secp256r1": 3, "secp384r1": 4}[key.curve.name]
+            parms = struct.pack(">HH", curve_id, self.NULL)
+            unique = self._tpm2b(nums.x.to_bytes(size, "big")) + self._tpm2b(nums.y.to_bytes(size, "big"))
+            alg_type = 0x0023
+        else:
+            nums = key.public_numbers()
+            parms = struct.pack(">HI", key.key_size, 0)
+            unique = self._tpm2b(nums.n.to_bytes(key.key_size // 8, "big"))
+            alg_type = 0x0001
+        tpmt = struct.pack(">HHI", alg_type, 0x000B, 0x00050072) + self._tpm2b(b"") + sign_parms + parms + unique
+        agent = MagicMock()
+        agent.agent_id = "test-agent"
+        agent.ak_tpm = base64.b64encode(self._tpm2b(tpmt)).decode("utf-8")
+        return agent
+
+    def _call(self, agent):
+        return AuthSession._pop_algorithms_for_ak(agent, "sha256", "rsassa")  # pylint: disable=protected-access
+
+    def test_ecc_ak_without_scheme_selects_ecdsa(self):
+        agent = self._ak(ec.generate_private_key(ec.SECP256R1()).public_key())
+        self.assertEqual(self._call(agent), ("sha256", "ecdsa"))
+
+    def test_ecc_ak_template_scheme_and_hash(self):
+        agent = self._ak(ec.generate_private_key(ec.SECP384R1()).public_key(), scheme=0x0018, hash_alg=0x000C)
+        self.assertEqual(self._call(agent), ("sha384", "ecdsa"))
+
+    def test_rsa_ak_keeps_defaults(self):
+        agent = self._ak(rsa.generate_private_key(65537, 2048).public_key())
+        self.assertEqual(self._call(agent), ("sha256", "rsassa"))
+
+    def test_rsa_ak_template_pss_sha512(self):
+        agent = self._ak(rsa.generate_private_key(65537, 2048).public_key(), scheme=0x0016, hash_alg=0x000D)
+        self.assertEqual(self._call(agent), ("sha512", "rsapss"))
+
+    def test_unsupported_template_scheme_keeps_key_type_default(self):
+        # ECSchnorr (0x001C) cannot be verified, so the key type default is kept and the PoP is rejected later
+        agent = self._ak(ec.generate_private_key(ec.SECP256R1()).public_key(), scheme=0x001C, hash_alg=0x000B)
+        self.assertEqual(self._call(agent), ("sha256", "ecdsa"))
+
+    def test_sha1_template_hash_is_not_accepted(self):
+        agent = self._ak(rsa.generate_private_key(65537, 2048).public_key(), scheme=0x0014, hash_alg=0x0004)
+        self.assertEqual(self._call(agent), ("sha256", "rsassa"))
+
+    def test_scheme_of_other_key_type_is_ignored(self):
+        agent = self._ak(ec.generate_private_key(ec.SECP256R1()).public_key(), scheme=0x0014, hash_alg=0x000B)
+        self.assertEqual(self._call(agent), ("sha256", "ecdsa"))
+
+    def test_unparseable_ak_keeps_defaults(self):
+        agent = MagicMock()
+        agent.agent_id = "test-agent"
+        agent.ak_tpm = base64.b64encode(b"ak").decode("utf-8")
+        self.assertEqual(self._call(agent), ("sha256", "rsassa"))
 
 
 class TestAuthSessionDeleteStale(unittest.TestCase):
