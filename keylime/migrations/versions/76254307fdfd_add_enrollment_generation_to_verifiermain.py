@@ -33,7 +33,9 @@ def downgrade_registrar():
 
 
 def upgrade_cloud_verifier():
-    op.add_column("verifiermain", sa.Column("enrollment_generation", sa.Integer(), nullable=False, server_default="0"))
+    op.add_column(
+        "verifiermain", sa.Column("enrollment_generation", sa.BigInteger(), nullable=False, server_default="0")
+    )
 
 
 def downgrade_cloud_verifier():

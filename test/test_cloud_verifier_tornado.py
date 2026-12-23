@@ -2,7 +2,7 @@
 
 Tests cover:
 1. _register_pending_event / _cancel_pending_event helpers
-2. store_attestation_state graceful handling when agent is deleted
+2. store_attestation_state / deletion guards bound to the enrollment generation
 3. AgentsHandler.get() race condition: session.refresh() raises InvalidRequestError
    when the attestation loop deletes the agent between query and refresh
 """
@@ -10,14 +10,25 @@ Tests cover:
 # pylint: disable=protected-access
 
 import asyncio
+import base64
+import copy
+import json
 import unittest
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+from sqlalchemy import create_engine
 from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from keylime import cloud_verifier_tornado
+from keylime.agentstates import AgentAttestState, AgentAttestStates
 from keylime.common import states
+from keylime.db.keylime_db import SessionManager
+from keylime.db.verifier_db import VerfierMain, VerifierAllowlist, VerifierMbpolicy
+from keylime.ima import ima
 
 
 class TestPendingEventRegistry(unittest.TestCase):
@@ -94,54 +105,6 @@ class TestPendingEventRegistry(unittest.TestCase):
         self.assertIs(cloud_verifier_tornado._pending_events["test-agent-1"], handle2)
 
 
-class TestStoreAttestationState(unittest.TestCase):
-    """Test store_attestation_state graceful handling of deleted agents."""
-
-    @patch("keylime.cloud_verifier_tornado.session_context")
-    def test_skips_when_agent_not_in_db(self, mock_session_ctx):
-        """store_attestation_state returns gracefully when agent is deleted from DB."""
-        mock_session = MagicMock()
-        mock_query_chain = MagicMock()
-        mock_query_chain.filter_by.return_value = mock_query_chain
-        mock_query_chain.filter.return_value = mock_query_chain
-        mock_query_chain.first.return_value = None
-        mock_session.query.return_value = mock_query_chain
-        mock_session_ctx.return_value.__enter__ = MagicMock(return_value=mock_session)
-        mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_attest_state = MagicMock()
-        mock_attest_state.get_ima_pcrs.return_value = {"10": "some_value"}
-        mock_attest_state.agent_id = "deleted-agent"
-        mock_attest_state.get_agent_id.return_value = "deleted-agent"
-
-        # Should not raise
-        cloud_verifier_tornado.store_attestation_state(mock_attest_state)
-
-        # Verify no attempt to set attributes on None
-        mock_session.add.assert_not_called()
-
-    @patch("keylime.cloud_verifier_tornado.session_context")
-    def test_skips_when_generation_mismatches(self, mock_session_ctx):
-        """store_attestation_state skips write when enrollment generation doesn't match."""
-        mock_session = MagicMock()
-        mock_query_chain = MagicMock()
-        mock_query_chain.filter_by.return_value = mock_query_chain
-        mock_query_chain.filter.return_value = mock_query_chain
-        mock_query_chain.first.return_value = None  # generation filter excludes the row
-        mock_session.query.return_value = mock_query_chain
-        mock_session_ctx.return_value.__enter__ = MagicMock(return_value=mock_session)
-        mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
-
-        mock_attest_state = MagicMock()
-        mock_attest_state.get_ima_pcrs.return_value = {"10": "some_value"}
-        mock_attest_state.agent_id = "stale-agent"
-        mock_attest_state.get_agent_id.return_value = "stale-agent"
-
-        cloud_verifier_tornado.store_attestation_state(mock_attest_state, expected_generation=0)
-
-        mock_session.add.assert_not_called()
-
-
 class TestCompleteDeletionIfTerminated(unittest.TestCase):
     """Test _complete_deletion_if_terminated helper."""
 
@@ -152,13 +115,14 @@ class TestCompleteDeletionIfTerminated(unittest.TestCase):
         mock_session = MagicMock()
         mock_agent = MagicMock()
         mock_agent.operational_state = 8  # states.TERMINATED
+        mock_agent.enrollment_generation = 7
         mock_session.query.return_value.filter_by.return_value.first.return_value = mock_agent
         mock_session_ctx.return_value.__enter__ = MagicMock(return_value=mock_session)
         mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
 
-        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123")
+        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123", 7)
 
-        mock_delete.assert_called_once_with(mock_session, "agent-123")
+        mock_delete.assert_called_once_with(mock_session, "agent-123", expected_generation=7)
 
     @patch("keylime.cloud_verifier_tornado.verifier_db_delete_agent")
     @patch("keylime.cloud_verifier_tornado.session_context")
@@ -169,7 +133,7 @@ class TestCompleteDeletionIfTerminated(unittest.TestCase):
         mock_session_ctx.return_value.__enter__ = MagicMock(return_value=mock_session)
         mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
 
-        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123")
+        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123", None)
 
         mock_delete.assert_not_called()
 
@@ -185,7 +149,7 @@ class TestCompleteDeletionIfTerminated(unittest.TestCase):
         mock_session_ctx.return_value.__enter__ = MagicMock(return_value=mock_session)
         mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
 
-        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123")
+        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123", None)
 
         mock_delete.assert_not_called()
         mock_logger.info.assert_called_once()
@@ -203,7 +167,7 @@ class TestCompleteDeletionIfTerminated(unittest.TestCase):
         mock_session_ctx.return_value.__enter__ = MagicMock(return_value=mock_session)
         mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
 
-        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123")
+        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123", None)
 
         mock_delete.assert_not_called()
         mock_logger.warning.assert_called_once()
@@ -214,7 +178,7 @@ class TestCompleteDeletionIfTerminated(unittest.TestCase):
         mock_session_ctx.return_value.__enter__ = MagicMock(side_effect=SQLAlchemyError("connection lost"))
         mock_session_ctx.return_value.__exit__ = MagicMock(return_value=False)
 
-        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123")
+        cloud_verifier_tornado._complete_deletion_if_terminated("agent-123", None)
 
 
 class TestCheckPushAgentTimeoutOnStartup(unittest.TestCase):
@@ -552,7 +516,7 @@ class TestPostHandlerTombstoneCleanup(unittest.TestCase):
         "ak_tpm": "test-ak",
     }
 
-    def _make_session_mock(self, agent_count, existing_agent=None):
+    def _make_session_mock(self, existing_agent=None):
         """Build a session mock that routes query() calls correctly.
 
         session.query(VerifierAllowlist) is used for IMA policy lookups.
@@ -568,8 +532,10 @@ class TestPostHandlerTombstoneCleanup(unittest.TestCase):
         mbpolicy_chain.filter_by.return_value.one_or_none.return_value = None
 
         agent_chain = MagicMock()
-        agent_chain.filter_by.return_value.count.return_value = agent_count
-        agent_chain.filter_by.return_value.first.return_value = existing_agent
+        # The POST duplicate check reads without a lock, but keep the chain
+        # lock-agnostic so it also matches queries that do take one.
+        agent_chain.filter_by.return_value.one_or_none.return_value = existing_agent
+        agent_chain.filter_by.return_value.with_for_update.return_value.one_or_none.return_value = existing_agent
 
         def route_query(model):
             model_name = getattr(model, "__name__", str(model))
@@ -633,92 +599,13 @@ class TestPostHandlerTombstoneCleanup(unittest.TestCase):
         """POST returns 409 when agent exists and is NOT terminated."""
         mock_agent = MagicMock()
         mock_agent.operational_state = states.GET_QUOTE
-        mock_session = self._make_session_mock(agent_count=1, existing_agent=mock_agent)
+        mock_session = self._make_session_mock(existing_agent=mock_agent)
 
         mock_echo = self._run_post(mock_session)
 
         mock_echo.assert_called_once()
         args = mock_echo.call_args[0]
         self.assertEqual(args[1], 409)
-
-    def test_post_cleans_up_terminated_agent(self):
-        """POST cleans up TERMINATED agent and does not return 409."""
-        mock_agent = MagicMock()
-        mock_agent.operational_state = states.TERMINATED
-        mock_agent.enrollment_generation = 0
-        mock_session = self._make_session_mock(agent_count=1, existing_agent=mock_agent)
-
-        with (
-            patch("keylime.cloud_verifier_tornado.verifier_db_delete_agent") as mock_delete,
-            patch("keylime.cloud_verifier_tornado.clear_agent_policy_cache") as mock_clear_cache,
-        ):
-            mock_echo = self._run_post(mock_session)
-
-        mock_clear_cache.assert_called_once_with(self.AGENT_ID)
-        mock_delete.assert_called_once_with(mock_session, self.AGENT_ID)
-
-        # Verify successful enrollment (HTTP 200)
-        mock_echo.assert_called_once()
-        args = mock_echo.call_args[0]
-        self.assertEqual(args[1], 200, "POST should return 200 for successful re-enrollment after TERMINATED cleanup")
-
-        # Verify agent was added to session
-        mock_session.add.assert_called()
-        mock_session.commit.assert_called()
-
-    def test_post_updates_auto_named_ima_policy_in_place(self):
-        """POST updates auto-named IMA policy in-place when content differs."""
-        # Mock existing IMA policy with a different checksum than what
-        # runtime_policy_db_contents will return ("abc123")
-        existing_policy = MagicMock()
-        existing_policy.checksum = "old-checksum-123"
-        existing_policy.ima_policy = "{}"
-        existing_policy.tpm_policy = "{}"
-
-        # _run_post patches VerifierAllowlist/VerifierMbpolicy with MagicMock(),
-        # so route_query can't match by class name.  Use call-order tracking:
-        # 1st query = VerfierMain (agent count check)
-        # 2nd query = VerifierAllowlist (IMA policy lookup)
-        # 3rd query = VerifierMbpolicy (MB policy lookup)
-        # 4th+ queries = VerfierMain again (agent add via session.add, etc.)
-        call_count = [0]
-
-        agent_chain = MagicMock()
-        agent_chain.filter_by.return_value.count.return_value = 0
-        agent_chain.filter_by.return_value.first.return_value = None
-
-        allowlist_chain = MagicMock()
-        allowlist_chain.filter_by.return_value.one_or_none.return_value = existing_policy
-
-        mbpolicy_chain = MagicMock()
-        mbpolicy_chain.filter_by.return_value.one_or_none.return_value = None
-
-        def route_query(_model):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return agent_chain
-            if call_count[0] == 2:
-                return allowlist_chain
-            if call_count[0] == 3:
-                return mbpolicy_chain
-            return agent_chain
-
-        mock_session = MagicMock()
-        mock_session.query.side_effect = route_query
-
-        mock_echo = self._run_post(mock_session)
-
-        # Verify HTTP 200 (successful enrollment)
-        mock_echo.assert_called_once()
-        args = mock_echo.call_args[0]
-        self.assertEqual(args[1], 200, "POST should return 200 when updating auto-named policy in-place")
-
-        # Verify policy attributes were updated in-place with new values
-        # (from the mocked runtime_policy_db_contents return: checksum="abc123")
-        self.assertEqual(existing_policy.checksum, "abc123")
-        self.assertEqual(existing_policy.ima_policy, "{}")
-        self.assertEqual(existing_policy.tpm_policy, "{}")
-        mock_session.commit.assert_called()
 
 
 class TestVerifierDbDeleteAgentPreservesSharedPolicies(unittest.TestCase):
@@ -825,7 +712,7 @@ class TestVerifierDbDeleteAgentPreservesSharedPolicies(unittest.TestCase):
 
         # Mock the .first() query for enrollment_generation — returns (10,) (mismatches expected 5)
         gen_chain = MagicMock()
-        gen_chain.filter_by.return_value.first.return_value = (10,)
+        gen_chain.filter_by.return_value.with_for_update.return_value.first.return_value = (10,)
 
         def route_query(model):
             # VerfierMain.enrollment_generation is a column attribute
@@ -842,12 +729,14 @@ class TestVerifierDbDeleteAgentPreservesSharedPolicies(unittest.TestCase):
 
         # Verify generation was checked
         gen_chain.filter_by.assert_called_once_with(agent_id=self.AGENT_ID)
-        gen_chain.filter_by.return_value.first.assert_called_once()
+        gen_chain.filter_by.return_value.with_for_update.return_value.first.assert_called_once()
 
         # Verify early return — no evidence/attestation deletion, no commit
         _mock_ev.delete_all.assert_not_called()
         _mock_att.delete_all.assert_not_called()
         session.commit.assert_not_called()
+        # The replacement enrollment's push-mode timeout must not be cancelled
+        _mock_push.cancel_agent_timeout.assert_not_called()
 
 
 class TestProcessAgentGenerationGuard(unittest.TestCase):
@@ -903,7 +792,7 @@ class TestProcessAgentGenerationGuard(unittest.TestCase):
         asyncio.run(cloud_verifier_tornado.process_agent(agent, states.GET_QUOTE))
 
         # Verify _complete_deletion_if_terminated was called (stops polling)
-        mock_complete_deletion.assert_called_once_with("test-agent-123")
+        mock_complete_deletion.assert_called_once_with("test-agent-123", 1)
 
     @patch("keylime.cloud_verifier_tornado._complete_deletion_if_terminated")
     @patch("keylime.cloud_verifier_tornado._cancel_pending_event")
@@ -944,6 +833,428 @@ class TestProcessAgentGenerationGuard(unittest.TestCase):
         mock_cancel.assert_called_once_with(agent)
         # No update session was needed — the coroutine returned early
         _mock_complete_deletion.assert_not_called()
+
+
+def _runtime_policy(exclude: str) -> str:
+    """Return a valid serialized runtime policy whose content depends on ``exclude``."""
+    policy = copy.deepcopy(ima.EMPTY_RUNTIME_POLICY)
+    policy["excludes"] = [exclude]
+    return json.dumps(policy)
+
+
+class _DbBackedTestCase(unittest.TestCase):
+    """Base class running the verifier code against a real in-memory SQLite database."""
+
+    AGENT_A = "aaaaaaaa-0000-0000-0000-00000000000a"
+    AGENT_B = "bbbbbbbb-0000-0000-0000-00000000000b"
+    VERIFIER_ID = "pull"  # config.get is patched to return "pull" for every key
+
+    def setUp(self):
+        self.engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        VerfierMain.metadata.create_all(self.engine)
+        self.session_manager = SessionManager()
+        AgentAttestStates.get_instance().map.clear()
+        cloud_verifier_tornado._pending_events.clear()
+
+        patches = [
+            patch(
+                "keylime.cloud_verifier_tornado.session_context",
+                lambda: self.session_manager.session_context(self.engine),
+            ),
+            patch("keylime.cloud_verifier_tornado.EvidenceItem.delete_all"),
+            patch("keylime.cloud_verifier_tornado.Attestation.delete_all"),
+            patch("keylime.cloud_verifier_tornado.config.get", return_value="pull"),
+            patch("keylime.cloud_verifier_tornado.config.getboolean", return_value=False),
+            patch("keylime.cloud_verifier_tornado.signing.get_runtime_policy_keys", return_value=None),
+            patch("keylime.cloud_verifier_tornado.ima.verify_runtime_policy"),
+            patch("keylime.cloud_verifier_tornado.keylime_api_version.is_supported_version", return_value=True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.ensure_future = patch("asyncio.ensure_future", side_effect=lambda c: c.close()).start()
+        self.cancel_timeout = patch("keylime.cloud_verifier_tornado.push_agent_monitor.cancel_agent_timeout").start()
+        self.addCleanup(patch.stopall)
+
+    def tearDown(self):
+        AgentAttestStates.get_instance().map.clear()
+        cloud_verifier_tornado._pending_events.clear()
+        self.engine.dispose()
+
+    def session(self) -> Session:
+        """Return a fresh, independent session on the test database."""
+        return Session(bind=self.engine, expire_on_commit=False)
+
+    def add_policy(self, name, policy_json=None, mb_policy=None):
+        """Insert an IMA policy (when ``policy_json`` is given) or an MB policy row; return its id."""
+        with self.session() as s:
+            if policy_json is not None:
+                row = VerifierAllowlist(**ima.runtime_policy_db_contents(name, policy_json))
+            else:
+                row = VerifierMbpolicy(name=name, mb_policy=mb_policy)
+            s.add(row)
+            s.commit()
+            return row.id
+
+    def add_agent(self, agent_id, state=states.GET_QUOTE, generation=11, ima_policy_id=None, mb_policy_id=None):
+        """Insert an agent row directly."""
+        with self.session() as s:
+            s.add(
+                VerfierMain(
+                    agent_id=agent_id,
+                    operational_state=state,
+                    enrollment_generation=generation,
+                    ima_policy_id=ima_policy_id,
+                    mb_policy_id=mb_policy_id,
+                    verifier_id=self.VERIFIER_ID,
+                    ip="10.0.0.1",
+                    port=9002,
+                    ak_tpm="ak-replacement",
+                    attestation_count=3,
+                    boottime=100,
+                    next_ima_ml_entry=5,
+                    tpm_policy='{"mask": "0x0"}',
+                    supported_version="2.1",
+                )
+            )
+            s.commit()
+
+    def get_agent(self, agent_id) -> Any:
+        with self.session() as s:
+            return s.query(VerfierMain).filter_by(agent_id=agent_id).one_or_none()
+
+    def get_allowlist(self, name) -> Any:
+        with self.session() as s:
+            return s.query(VerifierAllowlist).filter_by(name=name).one_or_none()
+
+    def get_mbpolicy(self, name) -> Any:
+        with self.session() as s:
+            return s.query(VerifierMbpolicy).filter_by(name=name).one_or_none()
+
+    def post(self, agent_id, runtime_policy="", mb_policy="", runtime_policy_name="", mb_policy_name=""):
+        """Invoke AgentsHandler.post() for ``agent_id``; return the HTTP status code."""
+        body = {
+            "cloudagent_ip": "127.0.0.1",
+            "cloudagent_port": "9002",
+            "supported_version": "2.1",
+            "mtls_cert": "disabled",
+            "runtime_policy_name": runtime_policy_name,
+            "runtime_policy": base64.b64encode(runtime_policy.encode()).decode(),
+            "runtime_policy_key": "",
+            "mb_policy": mb_policy,
+            "mb_policy_name": mb_policy_name,
+            "v": "test-v",
+            "tpm_policy": "{}",
+            "metadata": "{}",
+            "ima_sign_verification_keys": "",
+            "revocation_key": "",
+            "accept_tpm_hash_algs": ["sha256"],
+            "accept_tpm_encryption_algs": ["rsa"],
+            "accept_tpm_signing_algs": ["rsassa"],
+            "ak_tpm": "test-ak",
+        }
+        handler = _make_agents_handler(agent_id)
+        handler.request.body = json.dumps(body).encode()
+        with (
+            patch.object(
+                cloud_verifier_tornado.AgentsHandler,
+                "_AgentsHandler__validate_input",
+                return_value=({"agents": agent_id, "api_version": "2.1"}, agent_id),
+            ),
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+        ):
+            handler.post()
+        mock_echo.assert_called_once()
+        return mock_echo.call_args[0][1]
+
+
+class TestPostSharedAutoNamedPolicies(_DbBackedTestCase):
+    """POST onto an auto-named (agent UUID) policy that already exists."""
+
+    def test_shared_ima_policy_with_different_content_returns_409(self):
+        """T1: other agent keeps its IMA policy; no agent row is created."""
+        p1 = _runtime_policy("/p1")
+        policy_id = self.add_policy(self.AGENT_A, p1)
+        self.add_agent(self.AGENT_B, ima_policy_id=policy_id)
+        checksum_before = self.get_allowlist(self.AGENT_A).checksum
+
+        status = self.post(self.AGENT_A, runtime_policy=_runtime_policy("/p2"))
+
+        self.assertEqual(status, 409)
+        self.assertEqual(self.get_allowlist(self.AGENT_A).checksum, checksum_before)
+        self.assertEqual(self.get_allowlist(self.AGENT_A).ima_policy, p1)
+        self.assertEqual(self.get_agent(self.AGENT_B).ima_policy_id, policy_id)
+        self.assertIsNone(self.get_agent(self.AGENT_A))
+
+    def test_shared_ima_policy_with_same_content_is_reused(self):
+        """T2: identical content is silently reused by both agents."""
+        p1 = _runtime_policy("/p1")
+        policy_id = self.add_policy(self.AGENT_A, p1)
+        self.add_agent(self.AGENT_B, ima_policy_id=policy_id)
+
+        status = self.post(self.AGENT_A, runtime_policy=p1)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(self.get_agent(self.AGENT_A).ima_policy_id, policy_id)
+        self.assertEqual(self.get_agent(self.AGENT_B).ima_policy_id, policy_id)
+        self.assertEqual(self.get_allowlist(self.AGENT_A).ima_policy, p1)
+
+    def test_orphan_ima_policy_with_different_content_is_updated(self):
+        """T3: unused auto-named IMA policy is updated in place and linked."""
+        policy_id = self.add_policy(self.AGENT_A, _runtime_policy("/p1"))
+        p2 = _runtime_policy("/p2")
+
+        status = self.post(self.AGENT_A, runtime_policy=p2)
+
+        self.assertEqual(status, 200)
+        stored = self.get_allowlist(self.AGENT_A)
+        self.assertEqual(stored.id, policy_id)
+        self.assertEqual(stored.ima_policy, p2)
+        self.assertEqual(stored.checksum, ima.runtime_policy_db_contents(self.AGENT_A, p2)["checksum"])
+        self.assertEqual(self.get_agent(self.AGENT_A).ima_policy_id, policy_id)
+
+    def test_shared_mb_policy_with_different_content_returns_409(self):
+        """T4: other agent keeps its MB policy; no agent row is created."""
+        mb_id = self.add_policy(self.AGENT_A, mb_policy='{"old": true}')
+        self.add_agent(self.AGENT_B, mb_policy_id=mb_id)
+
+        status = self.post(self.AGENT_A, mb_policy='{"new": true}')
+
+        self.assertEqual(status, 409)
+        self.assertEqual(self.get_mbpolicy(self.AGENT_A).mb_policy, '{"old": true}')
+        self.assertEqual(self.get_agent(self.AGENT_B).mb_policy_id, mb_id)
+        self.assertIsNone(self.get_agent(self.AGENT_A))
+
+    def test_empty_mb_policy_onto_shared_mb_policy_returns_409(self):
+        """An empty submitted mb_policy counts as different content."""
+        mb_id = self.add_policy(self.AGENT_A, mb_policy='{"old": true}')
+        self.add_agent(self.AGENT_B, mb_policy_id=mb_id)
+
+        status = self.post(self.AGENT_A, mb_policy="")
+
+        self.assertEqual(status, 409)
+        self.assertEqual(self.get_mbpolicy(self.AGENT_A).mb_policy, '{"old": true}')
+
+    def test_orphan_mb_policy_update_rolls_back_when_agent_insert_fails(self):
+        """T5: the deferred MB update commits only together with the agent row."""
+        self.add_policy(self.AGENT_A, mb_policy='{"old": true}')
+        real_add = Session.add
+
+        def failing_add(session_self, instance, *args, **kwargs):
+            if isinstance(instance, VerfierMain):
+                raise SQLAlchemyError("insert failed")
+            return real_add(session_self, instance, *args, **kwargs)
+
+        with patch.object(Session, "add", failing_add):
+            status = self.post(self.AGENT_A, mb_policy='{"new": true}')
+
+        self.assertEqual(status, 400)
+        self.assertEqual(self.get_mbpolicy(self.AGENT_A).mb_policy, '{"old": true}')
+        self.assertIsNone(self.get_agent(self.AGENT_A))
+
+    def test_orphan_mb_policy_with_different_content_is_updated(self):
+        """Unused auto-named MB policy is updated together with the agent insert."""
+        mb_id = self.add_policy(self.AGENT_A, mb_policy='{"old": true}')
+
+        status = self.post(self.AGENT_A, mb_policy='{"new": true}')
+
+        self.assertEqual(status, 200)
+        self.assertEqual(self.get_mbpolicy(self.AGENT_A).mb_policy, '{"new": true}')
+        self.assertEqual(self.get_agent(self.AGENT_A).mb_policy_id, mb_id)
+
+
+class TestReenrollmentGenerationGuards(_DbBackedTestCase):
+    """Re-enrollment of TERMINATED agents and stale callbacks of the old enrollment."""
+
+    OLD_GEN = 11
+
+    def _reenroll(self):
+        """Tombstone AGENT_A (generation OLD_GEN) and re-enroll it; return the new generation."""
+        self.add_agent(self.AGENT_A, state=states.TERMINATED, generation=self.OLD_GEN)
+        self.assertEqual(self.post(self.AGENT_A, runtime_policy=_runtime_policy("/new")), 200)
+        return self.get_agent(self.AGENT_A).enrollment_generation
+
+    def test_reenroll_terminated_agent_persists_new_enrollment(self):
+        """T6: one row with a fresh generation and correct policy links."""
+        new_gen = self._reenroll()
+
+        with self.session() as s:
+            rows = s.query(VerfierMain).filter_by(agent_id=self.AGENT_A).all()
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row.operational_state, states.START)
+            self.assertEqual(row.ima_policy.name, self.AGENT_A)
+            self.assertEqual(row.ima_policy.ima_policy, _runtime_policy("/new"))
+            self.assertEqual(row.mb_policy.name, self.AGENT_A)
+        self.assertNotIn(new_gen, (self.OLD_GEN, 0))
+
+    def test_stale_delete_does_not_remove_replacement(self):
+        """T7: split read/delete with the old generation leaves the replacement intact."""
+        new_gen = self._reenroll()
+        AgentAttestStates.get_instance().get_by_agent_id(self.AGENT_A).set_next_ima_ml_entry(5)
+        self.cancel_timeout.reset_mock()
+
+        with self.session_manager.session_context(self.engine) as s:
+            cloud_verifier_tornado.verifier_db_delete_agent(s, self.AGENT_A, expected_generation=self.OLD_GEN)
+
+        row = self.get_agent(self.AGENT_A)
+        self.assertIsNotNone(row)
+        self.assertEqual(row.enrollment_generation, new_gen)
+        self.assertIsNotNone(self.get_allowlist(self.AGENT_A))
+        self.assertIn(self.AGENT_A, AgentAttestStates.get_instance().map)
+        self.cancel_timeout.assert_not_called()
+
+        # A TERMINATED replacement is not deleted by a stale completion either
+        with self.session() as s:
+            s.query(VerfierMain).filter_by(agent_id=self.AGENT_A).update({"operational_state": states.TERMINATED})
+            s.commit()
+        cloud_verifier_tornado._complete_deletion_if_terminated(self.AGENT_A, self.OLD_GEN)
+        self.assertIsNotNone(self.get_agent(self.AGENT_A))
+
+    def test_stale_timeout_callback_leaves_replacement_untouched(self):
+        """T8: process_agent with the old enrollment's dict neither writes nor schedules."""
+        self.add_agent(self.AGENT_A, generation=22)
+        old_agent = {
+            "agent_id": self.AGENT_A,
+            "operational_state": states.GET_QUOTE,
+            "enrollment_generation": self.OLD_GEN,
+            "ip": "192.168.0.99",
+            "port": 1234,
+            "ak_tpm": "ak-old",
+            "attestation_count": 999,
+            "pending_event": None,
+        }
+
+        with patch("keylime.cloud_verifier_tornado.tornado.ioloop.IOLoop.current") as mock_loop:
+            asyncio.run(cloud_verifier_tornado.process_agent(old_agent, states.GET_QUOTE_RETRY))
+
+        mock_loop.return_value.call_later.assert_not_called()
+        row = self.get_agent(self.AGENT_A)
+        self.assertEqual(row.enrollment_generation, 22)
+        self.assertEqual((row.ip, row.port, row.ak_tpm, row.attestation_count), ("10.0.0.1", 9002, "ak-replacement", 3))
+        self.assertEqual(row.operational_state, states.GET_QUOTE)
+
+    def test_stale_successful_quote_is_discarded(self):
+        """T9: an old successful quote does not touch shared state or the replacement."""
+        self.add_agent(self.AGENT_A, generation=22)
+        state = AgentAttestStates.get_instance().get_by_agent_id(self.AGENT_A)
+        state.set_next_ima_ml_entry(5)
+        old_agent = {
+            "agent_id": self.AGENT_A,
+            "enrollment_generation": self.OLD_GEN,
+            "ip": "192.168.0.99",
+            "port": 1234,
+            "supported_version": "2.1",
+            "ssl_context": None,
+            "tpm_policy": '{"mask": "0x0"}',
+        }
+        response = MagicMock(status_code=200, body=json.dumps({"results": {}}))
+
+        async def fake_request(*_args, **_kwargs):
+            return response
+
+        with (
+            patch("keylime.cloud_verifier_tornado.tornado_requests.request", side_effect=fake_request),
+            patch("keylime.cloud_verifier_tornado.cloud_verifier_common.process_quote_response") as mock_pqr,
+            patch("keylime.cloud_verifier_tornado.rmc") as mock_rmc,
+        ):
+            asyncio.run(cloud_verifier_tornado.invoke_get_quote(old_agent, None, "{}", False))
+
+        mock_pqr.assert_not_called()
+        mock_rmc.record_create.assert_not_called()
+        self.ensure_future.assert_not_called()
+        self.assertIs(AgentAttestStates.get_instance().get_by_agent_id(self.AGENT_A), state)
+        self.assertEqual(state.get_next_ima_ml_entry(), 5)
+        row = self.get_agent(self.AGENT_A)
+        self.assertEqual((row.next_ima_ml_entry, row.boottime), (5, 100))
+
+    def test_store_attestation_state_respects_generation(self):
+        """T10: matching generation writes the IMA state; a mismatch writes nothing."""
+        self.add_agent(self.AGENT_A, generation=22)
+        state = AgentAttestState(self.AGENT_A)
+        state.set_next_ima_ml_entry(42)
+        state.set_boottime(777)
+        state.get_pcr_state(10)  # mark PCR 10 as used (SHA1)
+        state.set_ima_pcrs({10: b"\x01" * 20})
+
+        cloud_verifier_tornado.store_attestation_state(state, expected_generation=self.OLD_GEN)
+        row = self.get_agent(self.AGENT_A)
+        self.assertEqual((row.next_ima_ml_entry, row.boottime, row.pcr10), (5, 100, None))
+
+        cloud_verifier_tornado.store_attestation_state(state, expected_generation=22)
+        row = self.get_agent(self.AGENT_A)
+        self.assertEqual((row.next_ima_ml_entry, row.boottime, row.pcr10), (42, 777, b"\x01" * 20))
+        self.assertEqual(row.ima_pcrs, [10])
+
+    def test_policy_delete_keeps_concurrent_replacement(self):
+        """T12: a replacement enrolled during policy DELETE survives and blocks the delete."""
+        policy_id = self.add_policy("shared-pol", _runtime_policy("/p"))
+        self.add_agent(self.AGENT_A, state=states.TERMINATED, generation=self.OLD_GEN, ima_policy_id=policy_id)
+        real_delete = cloud_verifier_tornado.verifier_db_delete_agent
+
+        def swap_then_delete(session, agent_id, expected_generation=None):
+            session.query(VerfierMain).filter_by(agent_id=agent_id).update(
+                {"enrollment_generation": 22, "operational_state": states.GET_QUOTE}
+            )
+            real_delete(session, agent_id, expected_generation=expected_generation)
+
+        handler = object.__new__(cloud_verifier_tornado.AllowlistHandler)
+        handler._req_handler_override = MagicMock()
+        with (
+            patch.object(
+                cloud_verifier_tornado.AllowlistHandler,
+                "_AllowlistHandler__validate_input",
+                return_value=(True, "shared-pol"),
+            ),
+            patch("keylime.cloud_verifier_tornado.verifier_db_delete_agent", side_effect=swap_then_delete),
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+        ):
+            handler.delete()
+
+        mock_echo.assert_called_once()
+        self.assertEqual(mock_echo.call_args[0][1], 409)
+        handler._req_handler_override.set_status.assert_not_called()
+        row = self.get_agent(self.AGENT_A)
+        self.assertEqual((row.enrollment_generation, row.ima_policy_id), (22, policy_id))
+        self.assertIsNotNone(self.get_allowlist("shared-pol"))
+
+
+class TestNewEnrollmentGeneration(unittest.TestCase):
+    """T11: _new_enrollment_generation never returns 0 or the previous generation."""
+
+    def test_redraws_zero_and_previous(self):
+        with patch("keylime.cloud_verifier_tornado.secrets.randbits", side_effect=[0, 7, 0, 9]) as mock_bits:
+            self.assertEqual(cloud_verifier_tornado._new_enrollment_generation(7), 9)
+        self.assertEqual(mock_bits.call_count, 4)
+        mock_bits.assert_called_with(63)
+
+
+class TestPutTerminatedAgent(_DbBackedTestCase):
+    """T13: PUT stop/reactivate on a TERMINATED agent returns 404 and changes nothing."""
+
+    def _put(self, action):
+        handler = _make_agents_handler(self.AGENT_A)
+        with (
+            patch.object(
+                cloud_verifier_tornado.AgentsHandler,
+                "_AgentsHandler__validate_input",
+                return_value=({"agents": self.AGENT_A, action: None}, self.AGENT_A),
+            ),
+            patch("keylime.cloud_verifier_tornado.web_util.echo_json_response") as mock_echo,
+            patch("keylime.cloud_verifier_tornado.process_agent") as mock_process,
+        ):
+            handler.put()
+        mock_echo.assert_called_once()
+        mock_process.assert_not_called()
+        return mock_echo.call_args[0][1]
+
+    def test_stop_and_reactivate_return_404(self):
+        self.add_agent(self.AGENT_A, state=states.TERMINATED)
+        for action in ("stop", "reactivate"):
+            with self.subTest(action=action):
+                self.assertEqual(self._put(action), 404)
+                self.assertEqual(self.get_agent(self.AGENT_A).operational_state, states.TERMINATED)
+        self.ensure_future.assert_not_called()
 
 
 if __name__ == "__main__":

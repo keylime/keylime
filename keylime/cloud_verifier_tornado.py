@@ -3,6 +3,7 @@ import base64
 import functools
 import multiprocessing
 import os
+import secrets
 import signal
 import sys
 import threading
@@ -222,7 +223,8 @@ def _cancel_pending_event(agent: Dict[str, Any]) -> None:
     if handle is None:
         return
     agent["pending_event"] = None
-    _pending_events.pop(agent["agent_id"], None)
+    if _pending_events.get(agent["agent_id"]) is handle:
+        del _pending_events[agent["agent_id"]]
     try:
         tornado.ioloop.IOLoop.current().remove_timeout(handle)
     except Exception as e:
@@ -262,6 +264,7 @@ def cancel_all_pending_events() -> None:
 
 
 def _from_db_obj(agent_db_obj: VerfierMain) -> Dict[str, Any]:
+    """Convert a VerfierMain row into the plain agent dict used by the attestation loop."""
     fields = [
         "agent_id",
         "v",
@@ -342,19 +345,76 @@ def verifier_read_policy_from_cache(stored_agent: VerfierMain) -> str:
     return ima_policy
 
 
-def verifier_db_delete_agent(session: Session, agent_id: str, expected_generation: Optional[int] = None) -> None:
-    # Cancel any pending timeout for PUSH mode agents
-    push_agent_monitor.cancel_agent_timeout(agent_id)
+def _new_enrollment_generation(previous: Optional[int] = None) -> int:
+    """Return a fresh random enrollment generation.
 
+    Generations identify one enrollment of an agent; they are only compared
+    for equality, never ordered.  A random non-zero 63-bit value guarantees
+    that a stale coroutine holding the generation of a previous enrollment
+    (even one whose row was physically deleted) will not match a new
+    enrollment.  The value never equals 0 (the column default for legacy
+    rows) nor ``previous``.
+    """
+    while True:
+        generation = secrets.randbits(63)
+        if generation not in (0, previous):
+            return generation
+
+
+def _is_current_enrollment(agent_id: str, generation: Optional[int]) -> Optional[bool]:
+    """Check whether ``generation`` is still the agent's current enrollment.
+
+    Returns True when ``generation`` is None (caller does not track
+    generations).  Returns False when the agent row is missing or when its
+    generation differs.  Returns None when the database cannot be read, so
+    the caller can retry instead of silently dropping the quote.
+    """
+    if generation is None:
+        return True
+    try:
+        with session_context() as session:
+            row = session.query(VerfierMain.enrollment_generation).filter_by(agent_id=agent_id).first()
+    except SQLAlchemyError:
+        logger.exception("SQLAlchemy Error checking enrollment generation for agent %s", agent_id)
+        return None
+    return row is not None and row[0] == generation
+
+
+def _policy_used_by_other_agent(session: Session, fk_column: Any, policy_id: Any, agent_id: str) -> bool:
+    """Return True if an agent other than ``agent_id`` references the policy ``policy_id`` via ``fk_column``."""
+    return (
+        session.query(VerfierMain.agent_id)
+        .filter(fk_column == policy_id, VerfierMain.agent_id != agent_id)  # pyright: ignore
+        .first()
+        is not None
+    )
+
+
+def verifier_db_delete_agent(session: Session, agent_id: str, expected_generation: Optional[int] = None) -> None:
+    """Delete an agent and its dependent data, then commit.
+
+    When ``expected_generation`` is given, the agent row is locked and its
+    enrollment generation is compared first; on mismatch (or if the row is
+    gone) nothing is touched — not the push-mode timeout, the in-memory
+    attestation state, nor any table — because the agent was re-enrolled and
+    the data belongs to the replacement.  The agent row delete is also
+    filtered by the generation.  Without ``expected_generation`` the agent is
+    deleted unconditionally.
+    """
     # When called with expected_generation, verify the agent row still belongs
     # to the expected enrollment before deleting anything.  A mismatch means
     # the agent was already re-enrolled and we must not touch the new data.
     if expected_generation is not None:
-        gen_row = session.query(VerfierMain.enrollment_generation).filter_by(agent_id=agent_id).first()
+        gen_row = (
+            session.query(VerfierMain.enrollment_generation).filter_by(agent_id=agent_id).with_for_update().first()
+        )
         current_gen: Optional[int] = gen_row[0] if gen_row is not None else None
         if current_gen is None or current_gen != expected_generation:
             logger.info("Agent %s generation %d already replaced, skipping cleanup", agent_id, expected_generation)
             return
+
+    # Cancel any pending timeout for PUSH mode agents
+    push_agent_monitor.cancel_agent_timeout(agent_id)
 
     get_AgentAttestStates().delete_by_agent_id(agent_id)
     # Delete in FK dependency order:
@@ -373,7 +433,10 @@ def verifier_db_delete_agent(session: Session, agent_id: str, expected_generatio
     EvidenceItem.delete_all(agent_id=agent_id, session_=session)
     Attestation.delete_all(agent_id=agent_id, session_=session)
     session.query(VerifierAttestations).filter_by(agent_id=agent_id).delete()
-    session.query(VerfierMain).filter_by(agent_id=agent_id).delete()
+    agent_query = session.query(VerfierMain).filter_by(agent_id=agent_id)
+    if expected_generation is not None:
+        agent_query = agent_query.filter_by(enrollment_generation=expected_generation)
+    agent_query.delete()
 
     # Only delete auto-named policies if no other agent references them
     allowlist_row = session.query(VerifierAllowlist).filter_by(name=agent_id).first()
@@ -390,11 +453,15 @@ def verifier_db_delete_agent(session: Session, agent_id: str, expected_generatio
     session.commit()
 
 
-def _complete_deletion_if_terminated(agent_id: str) -> None:
+def _complete_deletion_if_terminated(agent_id: str, expected_generation: Optional[int]) -> None:
     """Re-read the agent after a guarded update matched zero rows.
 
-    If the agent still exists and is TERMINATED, complete the deletion
-    now — there will be no future process_agent() cycle to do it.
+    If the agent row now belongs to another enrollment (generation differs
+    from ``expected_generation``), it was re-enrolled: log and return
+    without touching it.  If the agent still exists and is TERMINATED,
+    complete the deletion now — there will be no future process_agent()
+    cycle to do it — passing ``expected_generation`` so a concurrent
+    re-enrollment is never deleted.
     If the agent is TENANT_FAILED, leave it for the DELETE handler.
     If the agent is already gone, just log and return.
     """
@@ -403,9 +470,14 @@ def _complete_deletion_if_terminated(agent_id: str) -> None:
             agent = session.query(VerfierMain).filter_by(agent_id=agent_id).first()
             if agent is None:
                 logger.info("Agent %s was deleted during attestation, stopping poll cycle", agent_id)
+            elif (
+                expected_generation is not None
+                and agent.enrollment_generation != expected_generation  # pyright: ignore
+            ):
+                logger.info("Agent %s was superseded by a new enrollment, stopping poll cycle", agent_id)
             elif agent.operational_state == states.TERMINATED:  # pyright: ignore
                 logger.info("Agent %s was terminated during attestation, completing deletion", agent_id)
-                verifier_db_delete_agent(session, agent_id)
+                verifier_db_delete_agent(session, agent_id, expected_generation=expected_generation)
             elif agent.operational_state == states.TENANT_FAILED:  # pyright: ignore
                 logger.info("Agent %s tenant quote check failed, stopping poll cycle", agent_id)
             else:
@@ -419,30 +491,39 @@ def _complete_deletion_if_terminated(agent_id: str) -> None:
 
 
 def store_attestation_state(agentAttestState: AgentAttestState, expected_generation: Optional[int] = None) -> None:
+    """Persist the IMA-related attestation state of an agent.
+
+    Issues a single conditional UPDATE restricted to the agent and, when
+    ``expected_generation`` is given, to that enrollment generation, so a
+    stale attestation never overwrites the state of a replacement
+    enrollment.  Nothing is stored if the IMA log was not evaluated.
+    """
     # Only store if IMA log was evaluated
     if agentAttestState.get_ima_pcrs():
         agent_id = agentAttestState.agent_id
+        ima_pcrs_dict = agentAttestState.get_ima_pcrs()
+        values: Dict[Any, Any] = {
+            VerfierMain.boottime: agentAttestState.get_boottime(),
+            VerfierMain.next_ima_ml_entry: agentAttestState.get_next_ima_ml_entry(),
+            VerfierMain.ima_pcrs: list(ima_pcrs_dict.keys()),
+            VerfierMain.learned_ima_keyrings: agentAttestState.get_ima_keyrings().to_json(),
+        }
+        for pcr_num, value in ima_pcrs_dict.items():
+            column = getattr(VerfierMain, f"pcr{pcr_num}", None)
+            if column is not None:
+                values[column] = value
         try:
             with session_context() as session:
-                query = session.query(VerfierMain).filter_by(agent_id=agentAttestState.get_agent_id())
+                query = session.query(VerfierMain).filter_by(agent_id=agent_id)
                 if expected_generation is not None:
                     query = query.filter(VerfierMain.enrollment_generation == expected_generation)  # pyright: ignore
-                update_agent = query.first()
-                if update_agent is None:
+                updated = query.update(values, synchronize_session=False)
+                if updated == 0:
                     logger.warning(
                         "Agent %s no longer in database (or generation mismatch), "
                         "skipping attestation state storage",
                         agent_id,
                     )
-                    return
-                update_agent.boottime = agentAttestState.get_boottime()  # pyright: ignore
-                update_agent.next_ima_ml_entry = agentAttestState.get_next_ima_ml_entry()  # pyright: ignore
-                ima_pcrs_dict = agentAttestState.get_ima_pcrs()
-                update_agent.ima_pcrs = list(ima_pcrs_dict.keys())  # pyright: ignore
-                for pcr_num, value in ima_pcrs_dict.items():
-                    setattr(update_agent, f"pcr{pcr_num}", value)
-                update_agent.learned_ima_keyrings = agentAttestState.get_ima_keyrings().to_json()  # pyright: ignore
-                session.add(update_agent)
                 # session.commit() is automatically called by context manager
         except SQLAlchemyError as e:
             logger.error("SQLAlchemy Error on storing attestation state for agent %s: %s", agent_id, e)
@@ -769,6 +850,8 @@ class AgentsHandler(BaseHandler):
                 logger.info("DELETE returning 404 response. agent id: %s not associated to this verifer.", agent_id)
                 return
 
+            agent_generation: int = agent.enrollment_generation  # pyright: ignore
+
             # Cleanup the cache when the agent is deleted. Do it early.
             clear_agent_policy_cache(agent_id)
             logger.debug(
@@ -787,7 +870,7 @@ class AgentsHandler(BaseHandler):
             if mode == "push":
                 # Push mode: Always delete immediately (synchronous deletion)
                 try:
-                    verifier_db_delete_agent(session, agent_id)
+                    verifier_db_delete_agent(session, agent_id, expected_generation=agent_generation)
                     web_util.echo_json_response(self.req_handler, 200, "Success")
                     logger.info("DELETE (push mode) returning 200 response for agent id: %s", agent_id)
                 except SQLAlchemyError as e:
@@ -820,7 +903,7 @@ class AgentsHandler(BaseHandler):
                 if pending_handle is not None:
                     tornado.ioloop.IOLoop.current().remove_timeout(pending_handle)
                 try:
-                    verifier_db_delete_agent(session, agent_id)
+                    verifier_db_delete_agent(session, agent_id, expected_generation=agent_generation)
                     web_util.echo_json_response(self.req_handler, 200, "Success")
                     logger.info("DELETE (pull mode) returning 200 response for agent id: %s", agent_id)
                 except SQLAlchemyError as e:
@@ -873,7 +956,7 @@ class AgentsHandler(BaseHandler):
                     # (waiting for the next poll timer) — no in-flight
                     # coroutine will come along to detect TERMINATED and
                     # complete the deletion, so delete immediately.
-                    verifier_db_delete_agent(session, agent_id)
+                    verifier_db_delete_agent(session, agent_id, expected_generation=agent_generation)
                     # DB succeeded — now safe to cancel the timer.
                     tornado.ioloop.IOLoop.current().remove_timeout(pending_handle)
                     web_util.echo_json_response(self.req_handler, 200, "Success")
@@ -1032,7 +1115,7 @@ class AgentsHandler(BaseHandler):
                         "last_received_quote": 0,
                         "last_successful_attestation": 0,
                         "accept_attestations": True,
-                        "enrollment_generation": 0,
+                        "enrollment_generation": _new_enrollment_generation(),
                     }
 
                     if "verifier_ip" in json_body:
@@ -1099,24 +1182,33 @@ class AgentsHandler(BaseHandler):
                                 logger.warning("Could not find IMA policy with name %s", runtime_policy_name)
                                 return
 
-                        # Prevent overwriting existing agents with UUID provided in request
+                        # Prevent overwriting existing agents with UUID provided in request.
+                        # No lock is taken here: verifier_db_delete_agent re-checks and
+                        # locks the row by generation for the TERMINATED cleanup, and a
+                        # plain read avoids gap-lock deadlocks on MySQL/MariaDB when
+                        # enrolling fresh agents.
                         try:
-                            new_agent_count = session.query(VerfierMain).filter_by(agent_id=agent_id).count()
+                            existing_agent = session.query(VerfierMain).filter_by(agent_id=agent_id).one_or_none()
                         except SQLAlchemyError as e:
                             logger.error("SQLAlchemy Error for agent ID %s: %s", agent_id, e)
                             raise e
 
-                        next_generation = 0
-                        if new_agent_count > 0:
-                            existing_agent = session.query(VerfierMain).filter_by(agent_id=agent_id).first()
-                            if existing_agent and cast(int, existing_agent.operational_state) == states.TERMINATED:
+                        previous_generation: Optional[int] = None
+                        if existing_agent is not None:
+                            if cast(int, existing_agent.operational_state) == states.TERMINATED:
                                 logger.info(
                                     "Agent %s is TERMINATED (pending deletion). Cleaning up before re-enrollment.",
                                     agent_id,
                                 )
-                                next_generation = existing_agent.enrollment_generation + 1  # pyright: ignore
+                                previous_generation = existing_agent.enrollment_generation  # pyright: ignore
                                 clear_agent_policy_cache(agent_id)
-                                verifier_db_delete_agent(session, agent_id)
+                                verifier_db_delete_agent(session, agent_id, expected_generation=previous_generation)
+                                # A timer registered on this worker can only belong
+                                # to the old enrollment, and the row is now gone:
+                                # cancel it before re-enrolling.
+                                old_handle = _pending_events.pop(agent_id, None)
+                                if old_handle is not None:
+                                    tornado.ioloop.IOLoop.current().remove_timeout(old_handle)
                             else:
                                 web_util.echo_json_response(
                                     self.req_handler,
@@ -1126,8 +1218,8 @@ class AgentsHandler(BaseHandler):
                                 logger.warning("Agent of uuid %s already exists", agent_id)
                                 return
 
-                        # Set enrollment generation (incremented on re-enrollment)
-                        agent_data["enrollment_generation"] = next_generation
+                        # Random per-enrollment generation, distinct from the previous one
+                        agent_data["enrollment_generation"] = _new_enrollment_generation(previous_generation)
 
                         # Write IMA policy to database if needed
                         ima_policy_pending_update: Optional[Dict[str, Any]] = None
@@ -1187,6 +1279,20 @@ class AgentsHandler(BaseHandler):
                                     runtime_policy_name == agent_id
                                     and runtime_policy_stored.checksum != runtime_policy_db_format.get("checksum")
                                 ):
+                                    if _policy_used_by_other_agent(
+                                        session, VerfierMain.ima_policy_id, runtime_policy_stored.id, agent_id
+                                    ):
+                                        web_util.echo_json_response(
+                                            self.req_handler,
+                                            409,
+                                            f"IMA policy with name {runtime_policy_name} already exists with different "
+                                            "content and is used by another agent. Please provide a different "
+                                            "runtime_policy_name.",
+                                        )
+                                        logger.warning(
+                                            "Auto-named IMA policy %s is shared with another agent", runtime_policy_name
+                                        )
+                                        return
                                     ima_policy_pending_update = runtime_policy_db_format
                             except SQLAlchemyError as e:
                                 logger.error(
@@ -1202,6 +1308,7 @@ class AgentsHandler(BaseHandler):
                         mb_policy_name = json_body["mb_policy_name"]
                         mb_policy = json_body["mb_policy"]
                         mb_policy_stored = None
+                        mb_policy_pending_update = False
 
                         if mb_policy_name:
                             try:
@@ -1241,17 +1348,28 @@ class AgentsHandler(BaseHandler):
                                 logger.error("SQLAlchemy Error for agent ID %s: %s", agent_id, e)
                                 raise
 
-                            # Update auto-named mb_policy in-place when content differs
-                            if mb_policy and mb_policy_stored:
-                                mb_policy_db_format = mba.mb_policy_db_contents(mb_policy_name, mb_policy)
-                                if mb_policy_stored.mb_policy != mb_policy_db_format["mb_policy"]:
+                            # Auto-named mb_policy with different content (an empty
+                            # submitted policy counts as different): conflict if
+                            # another agent uses it, otherwise update it together
+                            # with the agent insert.
+                            if mb_policy_stored is not None and (mb_policy_stored.mb_policy or None) != (
+                                mb_policy or None
+                            ):
+                                if _policy_used_by_other_agent(
+                                    session, VerfierMain.mb_policy_id, mb_policy_stored.id, agent_id
+                                ):
+                                    web_util.echo_json_response(
+                                        self.req_handler,
+                                        409,
+                                        f"mb_policy with name {mb_policy_name} already exists with different content "
+                                        "and is used by another agent. Please provide a different mb_policy_name.",
+                                    )
                                     logger.warning(
-                                        "Auto-named measured boot policy '%s' already exists with different content. "
-                                        "Updating in-place; other agents sharing this policy will be affected.",
+                                        "Auto-named measured boot policy %s is shared with another agent",
                                         mb_policy_name,
                                     )
-                                    mb_policy_stored.mb_policy = mb_policy_db_format["mb_policy"]
-                                    session.commit()
+                                    return
+                                mb_policy_pending_update = True
 
                         # Store the policy into database if not stored
                         if mb_policy_stored is None:
@@ -1269,14 +1387,22 @@ class AgentsHandler(BaseHandler):
                         # Apply deferred IMA policy update-in-place now that all
                         # validation has passed (MB policy checks, etc.).
                         if ima_policy_pending_update is not None:
-                            logger.warning(
-                                "Auto-named IMA policy '%s' already exists with different content. "
-                                "Updating in-place; other agents sharing this policy will be affected.",
+                            logger.info(
+                                "Auto-named IMA policy '%s' is unused and has different content. Updating in-place.",
                                 runtime_policy_name,
                             )
                             for key, val in ima_policy_pending_update.items():
                                 if key != "name":
                                     setattr(runtime_policy_stored, key, val)
+                        if mb_policy_pending_update and mb_policy_stored is not None:
+                            logger.info(
+                                "Auto-named measured boot policy '%s' is unused and has different content. "
+                                "Updating in-place.",
+                                mb_policy_name,
+                            )
+                            mb_policy_stored.mb_policy = mba.mb_policy_db_contents(mb_policy_name, mb_policy)[
+                                "mb_policy"
+                            ]
 
                         # Write the agent to the database, attaching associated stored ima_policy and mb_policy
                         try:
@@ -1342,6 +1468,12 @@ class AgentsHandler(BaseHandler):
                     logger.info("PUT returning 404 response. agent id: %s not found.", agent_id)
                     return
 
+                # A TERMINATED agent is logically deleted (pending cleanup).
+                if cast(int, db_agent.operational_state) == states.TERMINATED:
+                    web_util.echo_json_response(self.req_handler, 404, "agent id not found")
+                    logger.info("PUT returning 404 response. agent id: %s is pending deletion.", agent_id)
+                    return
+
                 if "reactivate" in rest_params:
                     # Check if this is a push-mode agent (no ip/port) or pull-mode agent
                     is_push_mode = db_agent.ip is None and db_agent.port is None
@@ -1383,13 +1515,20 @@ class AgentsHandler(BaseHandler):
                     # do stuff for terminate
                     logger.debug("Stopping polling on %s", agent_id)
                     try:
-                        session.query(VerfierMain).filter(VerfierMain.agent_id == agent_id).update(  # pyright: ignore
-                            {"operational_state": states.TENANT_FAILED}
+                        updated = (
+                            session.query(VerfierMain)
+                            .filter(VerfierMain.agent_id == agent_id)  # pyright: ignore
+                            .filter(VerfierMain.operational_state != states.TERMINATED)  # pyright: ignore
+                            .update({"operational_state": states.TENANT_FAILED}, synchronize_session=False)
                         )
                         # session.commit() is automatically called by context manager
                     except SQLAlchemyError as e:
                         logger.error("SQLAlchemy Error: %s", e)
                         web_util.echo_json_response(self.req_handler, 500, "Internal server error")
+                        return
+                    if updated == 0:
+                        web_util.echo_json_response(self.req_handler, 404, "agent id not found")
+                        logger.info("PUT returning 404 response. agent id: %s is pending deletion.", agent_id)
                         return
 
                     # DB succeeded — now safe to cancel the pending poll
@@ -1521,7 +1660,19 @@ class AllowlistHandler(BaseHandler):
                     agent.agent_id,
                 )
                 clear_agent_policy_cache(str(agent.agent_id))
-                verifier_db_delete_agent(session, str(agent.agent_id))
+                generation: int = agent.enrollment_generation  # pyright: ignore
+                verifier_db_delete_agent(session, str(agent.agent_id), expected_generation=generation)
+
+            # A TERMINATED agent may have been re-enrolled concurrently with this
+            # policy; in that case the generation guard skipped its deletion.
+            remaining = session.query(VerfierMain.agent_id).filter_by(ima_policy_id=runtime_policy.id).first()
+            if remaining is not None:
+                web_util.echo_json_response(
+                    self.req_handler,
+                    409,
+                    f"Can't delete allowlist as it's currently in use by agent {remaining[0]}",
+                )
+                return
 
             try:
                 session.query(VerifierAllowlist).filter_by(name=allowlist_name).delete()
@@ -1882,7 +2033,19 @@ class MbpolicyHandler(BaseHandler):
                     agent.agent_id,
                 )
                 clear_agent_policy_cache(str(agent.agent_id))
-                verifier_db_delete_agent(session, str(agent.agent_id))
+                generation: int = agent.enrollment_generation  # pyright: ignore
+                verifier_db_delete_agent(session, str(agent.agent_id), expected_generation=generation)
+
+            # A TERMINATED agent may have been re-enrolled concurrently with this
+            # policy; in that case the generation guard skipped its deletion.
+            remaining = session.query(VerfierMain.agent_id).filter_by(mb_policy_id=mbpolicy.id).first()
+            if remaining is not None:
+                web_util.echo_json_response(
+                    self.req_handler,
+                    409,
+                    f"Can't delete mb_policy as it's currently in use by agent {remaining[0]}",
+                )
+                return
 
             try:
                 session.query(VerifierMbpolicy).filter_by(name=mb_policy_name).delete()
@@ -2407,7 +2570,7 @@ async def update_agent_api_version(
                 logger.info(
                     "Agent %s was terminated, stopped, or re-enrolled during version negotiation, stopping", agent_id
                 )
-                _complete_deletion_if_terminated(agent_id)
+                _complete_deletion_if_terminated(agent_id, agent_db["enrollment_generation"])
                 return None
 
         else:
@@ -2432,14 +2595,24 @@ async def invoke_get_quote(
     need_pubkey: bool,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> None:
+    """Request an integrity quote from a pull-mode agent and process the response.
+
+    Error responses are handed to process_agent(), which checks the
+    enrollment generation.  On success, the agent's enrollment generation is
+    re-checked before the shared in-memory attestation state is touched: a
+    callback belonging to a superseded enrollment returns without evaluating
+    the quote, recording it, persisting state or scheduling further work.
+    """
     quote_generation: Optional[int] = agent.get("enrollment_generation")
 
     # Clear tracking only — the timeout already fired (this *is* the callback),
     # so there is no handle to cancel via remove_timeout().  Done before the
     # shutdown check so tracking state is cleaned up even on early return.
-    if agent.get("pending_event") is not None:
+    fired_handle = agent.get("pending_event")
+    if fired_handle is not None:
         agent["pending_event"] = None
-        _pending_events.pop(agent["agent_id"], None)
+        if _pending_events.get(agent["agent_id"]) is fired_handle:
+            del _pending_events[agent["agent_id"]]
 
     if shutdown.is_shutting_down():
         logger.debug("Skipping get_quote for agent %s — shutting down", agent["agent_id"])
@@ -2510,6 +2683,22 @@ async def invoke_get_quote(
         failure.add_event("no_quote", "Unexpected Get Quote reponse from agent", False)
         asyncio.ensure_future(process_agent(agent, states.FAILED, failure))
     else:
+        # The agent may have been deleted and re-enrolled while the request was
+        # in flight.  No await happens between this check and
+        # store_attestation_state(), so a same-worker re-enrollment cannot
+        # interleave; store_attestation_state() guards the database across
+        # workers.
+        current_enrollment = _is_current_enrollment(agent["agent_id"], quote_generation)
+        if current_enrollment is None:
+            # Database error: retry the quote later instead of silently dropping it
+            asyncio.ensure_future(process_agent(agent, states.GET_QUOTE_RETRY))
+            return
+        if not current_enrollment:
+            logger.info(
+                "Discarding quote for agent %s: enrollment was superseded or removed",
+                agent["agent_id"],
+            )
+            return
         try:
             json_response = json.loads(response.body)
 
@@ -2552,9 +2741,11 @@ async def invoke_provide_v(agent: Dict[str, Any], timeout: float = DEFAULT_TIMEO
     # Clear tracking only — the timeout already fired (this *is* the callback),
     # so there is no handle to cancel via remove_timeout().  Done before the
     # shutdown check so tracking state is cleaned up even on early return.
-    if agent.get("pending_event") is not None:
+    fired_handle = agent.get("pending_event")
+    if fired_handle is not None:
         agent["pending_event"] = None
-        _pending_events.pop(agent["agent_id"], None)
+        if _pending_events.get(agent["agent_id"]) is fired_handle:
+            del _pending_events[agent["agent_id"]]
 
     if shutdown.is_shutting_down():
         logger.debug("Skipping provide_v for agent %s — shutting down", agent["agent_id"])
@@ -2716,6 +2907,14 @@ async def notify_error(
 async def process_agent(
     agent: Dict[str, Any], new_operational_state: int, failure: Failure = Failure(Component.INTERNAL, ["verifier"])
 ) -> None:
+    """Drive the pull-mode attestation state machine for one agent.
+
+    The stored row is re-read first; if its enrollment generation differs from
+    ``agent["enrollment_generation"]`` the agent was re-enrolled and this
+    (stale) cycle stops without touching the replacement.  TERMINATED agents
+    are deleted (guarded by the generation); otherwise the new state is
+    persisted and the next quote or retry is scheduled.
+    """
     # During shutdown, allow terminal-state transitions (FAILED, INVALID_QUOTE)
     # through so that final DB writes and revocation notifications complete.
     # Only skip non-terminal transitions that would schedule new polls/retries.
@@ -2830,7 +3029,7 @@ async def process_agent(
                         # session.commit() is automatically called by context manager
 
                     if rows == 0:
-                        _complete_deletion_if_terminated(agent["agent_id"])
+                        _complete_deletion_if_terminated(agent["agent_id"], agent.get("enrollment_generation"))
                         return
 
         # propagate all state, but remove none DB keys first (using exclude_db)
@@ -2860,7 +3059,7 @@ async def process_agent(
                 # session.commit() is automatically called by context manager
 
             if rows == 0:
-                _complete_deletion_if_terminated(agent["agent_id"])
+                _complete_deletion_if_terminated(agent["agent_id"], agent.get("enrollment_generation"))
                 return
         except SQLAlchemyError as e:
             logger.error("SQLAlchemy Error for agent ID %s: %s", agent["agent_id"], e)
