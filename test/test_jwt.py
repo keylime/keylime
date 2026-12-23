@@ -1686,6 +1686,27 @@ class DeriveIssuerTest(unittest.TestCase):
         issuer = derive_issuer(self._cert(ip_addresses=["64:ff9b::192.168.1.10"]), 8881)
         self.assertEqual(issuer, "https://[64:ff9b::c0a8:10a]:8881")
 
+    def test_ip_san_multicast_and_reserved_skipped(self):
+        # Multicast addresses name groups, not hosts, and the reserved
+        # ranges (broadcast included) cannot identify an individual
+        # endpoint -- neither is an identity. Checked on the embedded
+        # IPv4 form too, so a NAT64 spelling of a multicast address
+        # is skipped the same way.
+        for address in (
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "240.0.0.1",
+            "ff02::1",
+            "64:ff9b::224.0.0.1",
+        ):
+            with self.subTest(address=address):
+                with self.assertRaises(JwtSigningError):
+                    derive_issuer(self._cert(ip_addresses=[address]), 8881)
+        # A usable unicast behind a skipped entry still wins.
+        issuer = derive_issuer(self._cert(ip_addresses=["224.0.0.1", "192.168.1.10"]), 8881)
+        self.assertEqual(issuer, "https://192.168.1.10:8881")
+
     def test_ip_san_unspecified_skipped(self):
         # 0.0.0.0 / :: carry no identity at all.
         with self.assertRaises(JwtSigningError):
@@ -1883,6 +1904,15 @@ class ValidateIssTest(unittest.TestCase):
             "https://host/a|b",  # characters outside the RFC 3986 set
             "https://host/path?a[]=1",  # brackets outside a bracketed host, incl. queries: deliberately stricter
             "https://[not-an-ip]:8881",  # the bracketed host must be an IP literal
+            "https://[abc]:443",  # and must parse as IPv6, not just match the literal charset
+            "https://[127.0.0.1]:443",  # brackets carry an IPv6 literal; a dotted quad belongs outside them
+            "https://[::1%20]:443",  # a bare % is not the RFC 6874 zone delimiter; %20 is a space
+            "https://[fe80::1%65th0]:443",  # %65 = 'e': a mistyped %eth0 slips past a bare-% anchor
+            "https://[fe80::1%25]:443",  # the zone id must carry at least one character
+            "https://host:abc",  # an unbracketed port must be empty or digits
+            "https://host:443:80",  # a reg-name host carries no colons; a second one is invalid
+            "https://user:pass@host:443:80",  # the colon count is read after the last '@'
+            "https://user:pass@host:abc",  # the port is read after the last '@', not inside userinfo
             "mailto:[::1]",  # brackets require an authority component
             "issuer\x01",  # control characters are rejected in colon-free values too
             "1:issuer",  # scheme must start with a letter
@@ -1897,6 +1927,11 @@ class ValidateIssTest(unittest.TestCase):
             "https://verifier.example.com",
             "https://[::1]:8881",  # bracketed host with a port
             "https://[::1]:",  # bracketed host with an empty port (RFC 3986: port = *DIGIT)
+            "https://host:",  # unbracketed empty port is grammar-valid too
+            "https://user:pass@host",  # a colon inside userinfo is not a port
+            "https://[fe80::1%25e0]:443",  # percent-encoded zone id: the pre-% part must parse
+            "https://[fe80::1%25eth0]:443",  # real interface names are unreserved, not hex (RFC 6874)
+            "https://[fe80::1%25enp0s3]:443",  # and so are longer ones
             "https://[2001:db8::1]:8881/v3",  # path after a bracketed authority
             "https://[2001:db8::1]/path",  # no port at all
             "https://[::1]?q=1",  # query after a bracketed authority

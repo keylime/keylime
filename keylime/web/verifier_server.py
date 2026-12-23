@@ -27,6 +27,7 @@ from keylime.web.verifier.attestation_controller import AttestationController
 from keylime.web.verifier.evidence_controller import EvidenceController
 from keylime.web.verifier.identity_controller import IdentityController
 from keylime.web.verifier.ima_policy_controller import IMAPolicyController
+from keylime.web.verifier.jwks_controller import JwksController
 from keylime.web.verifier.mb_ref_state_controller import MBRefStateController
 from keylime.web.verifier.server_info_controller import ServerInfoController
 from keylime.web.verifier.session_controller import SessionController
@@ -450,6 +451,12 @@ class VerifierServer(Server):
         self._get("/", ServerInfoController, "show_root", auth_action=Action.READ_SERVER_INFO)
         self._get("/versions", ServerInfoController, "show_versions", auth_action=Action.READ_VERSION)
         self._get("/version", ServerInfoController, "show_versions", auth_action=Action.READ_VERSION)
+        # Public: JWKS endpoint at the domain root (keys serve all API versions)
+        self._get("/.well-known/jwks.json", JwksController, "get", auth_action=Action.READ_SERVER_INFO)
+        # RFC 9110 requires general-purpose servers to support HEAD, and
+        # JWKS fetchers and caches commonly probe with it. The same action
+        # serves it; Tornado drops the body for HEAD automatically.
+        self._head("/.well-known/jwks.json", JwksController, "get", auth_action=Action.READ_SERVER_INFO)
 
     @Server.version_scope(2)
     def _v2_routes(self) -> None:
