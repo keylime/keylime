@@ -284,9 +284,22 @@ def __hash_pcr_banks(
     return quote_digest, pcrs_dict
 
 
-def __get_and_hash_pcrs(pcrblob: bytes, hash_alg: int) -> Tuple[bytes, Dict[int, str]]:
-    pcr_select_count, tpml_pcr_selection, pcr_values = __get_pcrs_from_blob(pcrblob)
-    return __hash_pcr_banks(hash_alg, pcr_select_count, tpml_pcr_selection, pcr_values)
+def __check_pcr_selection(
+    signed_selection: List[Tuple[int, int]], pcr_select_count: int, tpml_pcr_selection: Dict[int, int], hash_alg: int
+) -> None:
+    """Check that the pcrblob selection matches the signed one, and only the expected bank is quoted"""
+    signed_banks = {alg: select for alg, select in signed_selection if select}
+    blob_banks = {alg: select for alg, select in tpml_pcr_selection.items() if select}
+
+    if pcr_select_count != len(signed_selection) or blob_banks != signed_banks:
+        raise Exception("The PCR selection in the PCR data differs from the signed PCR selection in the quote")
+
+    if len(signed_selection) != len({alg for alg, _ in signed_selection}):
+        raise Exception("The signed PCR selection in the quote contains duplicated PCR banks")
+
+    unexpected_banks = set(signed_banks) - {hash_alg}
+    if unexpected_banks:
+        raise Exception(f"The quote contains PCRs from unexpected PCR banks: {sorted(unexpected_banks)}")
 
 
 def checkquote(
@@ -366,8 +379,12 @@ def checkquote(
     if not nonce_matched:
         raise Exception("The nonce from the attestation differs from the expected nonce")
 
+    # The pcrblob selection is not signed, so it must match the signed one
+    pcr_select_count, tpml_pcr_selection, pcr_values = __get_pcrs_from_blob(pcrblob)
+    __check_pcr_selection(retDict["attested.quote.pcrSelect"], pcr_select_count, tpml_pcr_selection, hash_alg)
+
     # Check that correct quote_digest was used which is equivalent to hash(quoteblob)
-    compare_digest, pcrs_dict = __get_and_hash_pcrs(pcrblob, hash_alg)
+    compare_digest, pcrs_dict = __hash_pcr_banks(hash_alg, pcr_select_count, tpml_pcr_selection, pcr_values)
     if retDict["attested.quote.pcrDigest"] != compare_digest:
         raise Exception("The digest used for quoting is different than the one that was calculated")
 
