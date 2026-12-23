@@ -334,7 +334,6 @@ class PersistableModel(BasicModel, metaclass=PersistableModelMeta):  # pylint: d
 
             if not association:
                 self.change(name, value)
-                setattr(self._db_mapping_inst, name, value)
                 continue
 
             if process_associations:
@@ -343,6 +342,9 @@ class PersistableModel(BasicModel, metaclass=PersistableModelMeta):  # pylint: d
 
                 for item in value:
                     record_set.add(association.other_model(item))
+
+        for name, serialized in self.get_db_changes().items():
+            setattr(self._db_mapping_inst, name, serialized)
 
         self._force_commit_changes()
 
@@ -363,11 +365,12 @@ class PersistableModel(BasicModel, metaclass=PersistableModelMeta):  # pylint: d
 
         json_embeds = list(type(self).embeds_one_associations.keys()) + list(type(self).embeds_many_associations.keys())
 
-        for name, value in self.render(json_embeds).items():
-            if isinstance(value, dict):
-                changes[name] = Dictionary().db_dump(value, dialect)
-            elif isinstance(value, list):
-                changes[name] = List().db_dump(value, dialect)
+        if json_embeds:
+            for name, value in self.render(json_embeds).items():
+                if isinstance(value, dict):
+                    changes[name] = Dictionary().db_dump(value, dialect)
+                elif isinstance(value, list):
+                    changes[name] = List().db_dump(value, dialect)
 
         for embed in type(self).embeds_inline_associations.values():
             embed_record_set = embed.get_record_set(self)
@@ -395,6 +398,16 @@ class PersistableModel(BasicModel, metaclass=PersistableModelMeta):  # pylint: d
             with db_manager.session_context(session) as session:
                 session.add(self._db_mapping_inst)
             # pylint: enable=redefined-argument-from-local
+
+            # Read back auto-generated primary key values (e.g., autoincrement IDs) from the DB mapping.
+            # After SQLAlchemy flushes, auto-generated values are on the mapping but not in the model's
+            # _committed or _changes dicts. Store them so model.id is available after commit.
+            for pk_name in type(self).primary_key:
+                if pk_name not in self._changes and pk_name not in self._committed:
+                    db_value = getattr(self._db_mapping_inst, pk_name, None)
+                    if db_value is not None:
+                        field = type(self).fields[pk_name]  # pylint: disable=unsubscriptable-object
+                        self._committed[pk_name] = field.data_type.db_load(db_value, db_manager.engine.dialect)
 
             # Changes should be marked as committed only after the entire transaction succeeds, so return early if
             # method was called with a pre-existing session
