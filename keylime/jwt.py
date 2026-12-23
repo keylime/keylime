@@ -232,9 +232,14 @@ _BRACKET_TAIL_RE = re.compile(r"(?::\d*)?")
 _HOSTNAME_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _HOSTNAME_RE = re.compile(rf"{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*\.?")
 
-# Characters allowed inside a bracketed IPv6 literal (RFC 3986
-# IP-literal; the zone-id spelling carries percent-encoding).
-_IP_LITERAL_INNER_RE = re.compile(r"[0-9A-Fa-f:.%]+")
+# A bracketed IPv6 literal (RFC 3986 IP-literal), optionally with an
+# RFC 6874 zone id: the URI spelling introduces the zone with the %25
+# escape (a bare % is not the delimiter), and the id itself is at
+# least one unreserved character (optionally percent-encoded) -- real
+# interface names like eth0 or enp0s3 are NOT hex. The IPv6Address
+# parse of the pre-percent part further down is the authoritative
+# check; this charset pass exists to reject non-literal shapes early.
+_IP_LITERAL_INNER_RE = re.compile(r"[0-9A-Fa-f:.]+(?:%25[0-9A-Za-z._~%-]+)?")
 
 
 def _validate_uri(value: str) -> None:
@@ -299,6 +304,19 @@ def _validate_uri(value: str) -> None:
             raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: unbalanced brackets in the host")
         if not _IP_LITERAL_INNER_RE.fullmatch(authority[open_idx + 1 : close_idx]):
             raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: the bracketed host is not an IP literal")
+        # The charset check admits an IPv6 literal (hex, colons and dots)
+        # optionally followed by an RFC 6874 %25-introduced zone id of
+        # unreserved characters; the host must also PARSE as an IPv6
+        # literal (the zone-id spelling is legal, so only the part
+        # before the percent is parsed). This is what keeps e.g.
+        # https://[abc]:443 and https://[127.0.0.1]:443 out: brackets
+        # carry an IPv6 literal, nothing else.
+        try:
+            ipaddress.IPv6Address(authority[open_idx + 1 : close_idx].split("%", 1)[0])
+        except ValueError as e:
+            raise JwtSigningError(
+                f"JWT issuer {value!r} is not a valid URI: the bracketed host is not an IPv6 literal"
+            ) from e
         host = authority.rsplit("@", 1)[-1]
         if not (host.startswith("[") and "]" in host):
             raise JwtSigningError(
@@ -314,6 +332,21 @@ def _validate_uri(value: str) -> None:
     # the strength of the bracket checks alone.
     if authority is not None and authority.count("@") > 1:
         raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: multiple '@' in the authority")
+    if authority is not None and "[" not in authority:
+        # An unbracketed host carries no colons of its own, so in the
+        # post-userinfo authority the one colon separates the port,
+        # which must be empty or digits (RFC 3986 port = *DIGIT).
+        # https://host:abc and https://host:443:80 would otherwise pass
+        # every check and be minted into the iss claim verbatim -- the
+        # reg-name grammar has no colons, so a second one is invalid.
+        host = authority.rsplit("@", 1)[-1]
+        if host.count(":") > 1:
+            raise JwtSigningError(
+                f"JWT issuer {value!r} is not a valid URI: an unbracketed host carries at most one colon (the port separator)"
+            )
+        port = host.rsplit(":", 1)[1] if ":" in host else ""
+        if re.fullmatch(r"[0-9]*", port) is None:
+            raise JwtSigningError(f"JWT issuer {value!r} is not a valid URI: the port is not numeric")
 
 
 def validate_iss(value: str) -> None:

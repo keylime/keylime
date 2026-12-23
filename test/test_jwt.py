@@ -1904,6 +1904,15 @@ class ValidateIssTest(unittest.TestCase):
             "https://host/a|b",  # characters outside the RFC 3986 set
             "https://host/path?a[]=1",  # brackets outside a bracketed host, incl. queries: deliberately stricter
             "https://[not-an-ip]:8881",  # the bracketed host must be an IP literal
+            "https://[abc]:443",  # and must parse as IPv6, not just match the literal charset
+            "https://[127.0.0.1]:443",  # brackets carry an IPv6 literal; a dotted quad belongs outside them
+            "https://[::1%20]:443",  # a bare % is not the RFC 6874 zone delimiter; %20 is a space
+            "https://[fe80::1%65th0]:443",  # %65 = 'e': a mistyped %eth0 slips past a bare-% anchor
+            "https://[fe80::1%25]:443",  # the zone id must carry at least one character
+            "https://host:abc",  # an unbracketed port must be empty or digits
+            "https://host:443:80",  # a reg-name host carries no colons; a second one is invalid
+            "https://user:pass@host:443:80",  # the colon count is read after the last '@'
+            "https://user:pass@host:abc",  # the port is read after the last '@', not inside userinfo
             "mailto:[::1]",  # brackets require an authority component
             "issuer\x01",  # control characters are rejected in colon-free values too
             "1:issuer",  # scheme must start with a letter
@@ -1918,6 +1927,11 @@ class ValidateIssTest(unittest.TestCase):
             "https://verifier.example.com",
             "https://[::1]:8881",  # bracketed host with a port
             "https://[::1]:",  # bracketed host with an empty port (RFC 3986: port = *DIGIT)
+            "https://host:",  # unbracketed empty port is grammar-valid too
+            "https://user:pass@host",  # a colon inside userinfo is not a port
+            "https://[fe80::1%25e0]:443",  # percent-encoded zone id: the pre-% part must parse
+            "https://[fe80::1%25eth0]:443",  # real interface names are unreserved, not hex (RFC 6874)
+            "https://[fe80::1%25enp0s3]:443",  # and so are longer ones
             "https://[2001:db8::1]:8881/v3",  # path after a bracketed authority
             "https://[2001:db8::1]/path",  # no port at all
             "https://[::1]?q=1",  # query after a bracketed authority
