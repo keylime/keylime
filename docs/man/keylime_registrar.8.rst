@@ -67,7 +67,8 @@ Essential configuration options:
    Allowed identity (``default``, ``ek_cert_or_iak_idevid``, ``ek_cert``, ``iak_idevid``)
 
 **malformed_cert_action**
-   ``warn`` (default), ``reject``, or ``ignore``
+   ``warn`` (default), ``reject``, or ``ignore``. For CA certificates in the
+   TPM trust store, ``reject`` only logs a warning, like ``warn``
 
 **durable_attestation_import** (optional)
    Python import path to enable Durable Attestation

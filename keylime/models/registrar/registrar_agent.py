@@ -119,8 +119,9 @@ class RegistrarAgent(PersistableModel):
         # This is the directory currently used to trust IAK/IDevID certificates but this will be replaced with a
         # more robust trust store implementation in a subsequent PR
         trust_store = config.get("tenant", "tpm_cert_store")
+        malformed_cert_action = config.get("registrar", "malformed_cert_action")
 
-        if not cert_utils.verify_cert(cert, trust_store, cert_type):
+        if not cert_utils.verify_cert(cert, trust_store, cert_type, malformed_cert_action):
             self._add_error(cert_field, "must contain a certificate issued by a CA present in the trust store")
 
     def _check_cert_compliance(self, cert_field):

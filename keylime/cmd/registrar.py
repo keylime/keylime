@@ -2,7 +2,7 @@ import sys
 
 import cryptography
 
-from keylime import api_version, config, keylime_logging
+from keylime import api_version, cert_utils, config, keylime_logging, tpm_ek_ca
 from keylime.common.migrations import apply
 from keylime.models import da_manager, db_manager
 from keylime.shared_data import initialize_shared_memory
@@ -42,6 +42,15 @@ def _check_devid_requirements() -> None:
             )
 
 
+def _warn_malformed_ca_certs() -> None:
+    """Warns about malformed CA certificates in the store used to verify IAK/IDevID certificates."""
+    try:
+        trusted_certs = tpm_ek_ca.cert_loader(config.get("tenant", "tpm_cert_store"))
+        cert_utils.warn_malformed_ca_certs(trusted_certs, config.get("registrar", "malformed_cert_action"))
+    except Exception as err:
+        logger.warning("Error loading trusted certificates from the TPM cert store: %s", err)
+
+
 def main() -> None:
     _log_startup_info()
 
@@ -51,6 +60,8 @@ def main() -> None:
 
     # Check if DevID is required in config and, if so, that the required dependencies are met
     _check_devid_requirements()
+    # Must be called before server.start_multi() so that the worker processes do not repeat the warning
+    _warn_malformed_ca_certs()
     # Prepare to use the registrar database
     db_manager.make_engine("registrar")
     # Prepare backend for durable attestation, if configured

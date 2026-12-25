@@ -251,12 +251,13 @@ class Tpm:
         return False
 
     @staticmethod
-    def verify_ek(ekcert: bytes, tpm_cert_store: str) -> bool:
+    def verify_ek(ekcert: bytes, tpm_cert_store: str, malformed_cert_action: str = "warn") -> bool:
         """Verify that the provided EK certificate is signed by a trusted root
         :param ekcert: The Endorsement Key certificate in DER format
+        :param malformed_cert_action: "ignore" disables the warning about malformed CA certificates in the store
         :returns: True if the certificate can be verified, false otherwise
         """
-        return cert_utils.verify_ek(ekcert, tpm_cert_store)
+        return cert_utils.verify_ek(ekcert, tpm_cert_store, malformed_cert_action)
 
     @staticmethod
     def _get_quote_parameters(quote: str, compressed: bool) -> Tuple[bytes, bytes, bytes]:

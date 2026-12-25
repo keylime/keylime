@@ -2,7 +2,7 @@ import io
 import os.path
 import subprocess
 import sys
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 from cryptography import exceptions as crypto_exceptions
 from cryptography import x509
@@ -33,6 +33,9 @@ OID_HW_MODULE_NAME = "1.3.6.1.5.5.7.8.4"
 OID_HWTYPE_TPM = "2.23.133.1.2"
 
 logger = keylime_logging.init_logging("cert_utils")
+
+# The (file path, PEM text) pairs already checked by warn_malformed_ca_certs()
+_checked_ca_certs: Set[Tuple[str, str]] = set()
 
 
 def is_x509_cert(cert_data: bytes) -> bool:
@@ -96,19 +99,21 @@ def unwrap_x509_octet_string(der_cert_data: bytes) -> bytes:
     return der_cert_data
 
 
-def x509_pem_cert(pem_cert_data: str) -> Certificate:
+def x509_pem_cert(pem_cert_data: str, warn: bool = True) -> Certificate:
     """Load an x509 certificate provided in PEM format
     :param pem_cert_data: the base-64 encoded PEM certificate
     :type pem_cert_data: str
+    :param warn: whether to log a warning when the fallback parser is needed
     :returns: cryptography.x509.Certificate
     """
     try:
         return x509.load_pem_x509_certificate(data=pem_cert_data.encode("utf-8"), backend=default_backend())
     except Exception as err:
-        logger.warning(
-            "Failed to parse PEM data with python-cryptography (might not be strictly conforming to DER ASN.1 encoding): %s",
-            err,
-        )
+        if warn:
+            logger.warning(
+                "Failed to parse PEM data with python-cryptography (might not be strictly conforming to DER ASN.1 encoding): %s",
+                err,
+            )
         # Let's read the DER bytes from the base-64 PEM.
         der_data = pem.readPemFromFile(io.StringIO(pem_cert_data))
         # Now we can load it as we do in x509_der_cert().
@@ -116,11 +121,45 @@ def x509_pem_cert(pem_cert_data: str) -> Certificate:
         return x509.load_der_x509_certificate(data=encoder.encode(pyasn1_cert), backend=default_backend())
 
 
-def verify_cert(cert: Certificate, tpm_cert_store: str, cert_type: str = "") -> bool:
+def warn_malformed_ca_certs(trusted_certs: Dict[str, str], malformed_cert_action: str) -> None:
+    """Log one warning naming the CA certificates which only the fallback parser accepts, and why any other file cannot
+    be parsed. Each version of a file is checked once per process.
+    :param trusted_certs: The PEM text of each certificate by file path, as returned by tpm_ek_ca.cert_loader()
+    :param malformed_cert_action: "ignore" disables these warnings
+    """
+    if malformed_cert_action == "ignore":
+        return
+
+    unchecked_certs = trusted_certs.items() - _checked_ca_certs
+    _checked_ca_certs.update(unchecked_certs)
+
+    malformed_certs = []
+    for cert_file, pem_cert in sorted(unchecked_certs):
+        try:
+            x509.load_pem_x509_certificate(data=pem_cert.encode("utf-8"), backend=default_backend())
+        except Exception as err:
+            try:
+                x509_pem_cert(pem_cert, warn=False)
+                malformed_certs.append(f"'{cert_file}'")
+            except Exception:
+                logger.warning("Failed to parse certificate file %s with python-cryptography: %s", cert_file, err)
+
+    if malformed_certs:
+        logger.warning(
+            "CA certificate(s) %s may not conform to strict ASN.1 DER encoding rules and were re-encoded before "
+            "parsing by python-cryptography",
+            ", ".join(malformed_certs),
+        )
+
+
+def verify_cert(
+    cert: Certificate, tpm_cert_store: str, cert_type: str = "", malformed_cert_action: str = "warn"
+) -> bool:
     """Verify that the provided certificate is signed by a trusted root
     :param cert: The certificate as a cryptography.x509.Certificate
     :param tpm_cert_store: The path for the TPM certificate store
     :param cert_type: Type of certificate as string for logging
+    :param malformed_cert_action: "ignore" disables the warning about malformed CA certificates in the store
     :returns: True if the certificate can be verified, False otherwise
     """
     try:
@@ -129,10 +168,12 @@ def verify_cert(cert: Certificate, tpm_cert_store: str, cert_type: str = "") -> 
         logger.warning("Error loading trusted certificates from the TPM cert store: %s", err)
         return False
 
+    warn_malformed_ca_certs(trusted_certs, malformed_cert_action)
+
     try:
         for cert_file, pem_cert in trusted_certs.items():
             try:
-                signcert = x509_pem_cert(pem_cert)
+                signcert = x509_pem_cert(pem_cert, warn=False)
             except Exception as err:
                 logger.warning("Ignoring certificate file %s due to error: %s", cert_file, str(err))
                 continue
@@ -210,10 +251,11 @@ def check_tpm_origin(cert: Certificate, cert_type: str = "") -> bool:
     return True
 
 
-def verify_ek(ekcert: bytes, tpm_cert_store: str) -> bool:
+def verify_ek(ekcert: bytes, tpm_cert_store: str, malformed_cert_action: str = "warn") -> bool:
     """Verify that the provided EK certificate is signed by a trusted root
     :param ekcert: The Endorsement Key certificate in DER format
     :param tpm_cert_store: The path for the TPM certificate store
+    :param malformed_cert_action: "ignore" disables the warning about malformed CA certificates in the store
     :returns: True if the certificate can be verified, False otherwise
     """
     try:
@@ -222,7 +264,7 @@ def verify_ek(ekcert: bytes, tpm_cert_store: str) -> bool:
         # Log the exception so we don't lose the raw message
         logger.exception(err)
         raise Exception("Error processing ek/ekcert. Does this TPM have a valid EK?").with_traceback(sys.exc_info()[2])
-    return verify_cert(ek509, tpm_cert_store, "EK")
+    return verify_cert(ek509, tpm_cert_store, "EK", malformed_cert_action)
 
 
 def verify_ek_script(script: Optional[str], env: Optional[Dict[str, str]], cwd: Optional[str]) -> bool:
