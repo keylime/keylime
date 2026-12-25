@@ -862,10 +862,37 @@ CA Configuration (``/etc/keylime/ca.conf``)
       - ``2048``
       - 2.0
       - ``KEYLIME_CA_CERT_BITS``
+    * - ``cert_key_algorithm``
+      - ``rsa``
+      - 2.6
+      - ``KEYLIME_CA_CERT_KEY_ALGORITHM``
+    * - ``cert_key_curve``
+      - ``secp256r1``
+      - 2.6
+      - ``KEYLIME_CA_CERT_KEY_CURVE``
     * - ``cert_crl_dist``
       - ``http://localhost:38080/crl``
       - 2.0
       - ``KEYLIME_CA_CERT_CRL_DIST``
+
+``cert_key_algorithm`` selects the key algorithm of newly generated certificates:
+
+* ``rsa``: the key size is set by ``cert_bits``.
+* ``ecdsa``: the curve is set by ``cert_key_curve`` (``secp256r1``, ``secp384r1`` or ``secp521r1``).
+* ``mldsa65``: requires python-cryptography 49 or newer where the CA is managed, and
+  OpenSSL 3.5 or newer with TLS 1.3 on every peer, including the agents.
+
+To switch an existing deployment, remove the generated certificates (``cv_ca`` and
+``reg_ca`` in the Keylime working directory) and restart the verifier, then the registrar.
+This creates a new CA. On every other host that has copies of the old files, such as
+``cacert.crt`` on the agents, replace them with the new files and restart the services that
+use them. Certificates issued from the old CA with ``keylime_ca`` must be issued again.
+
+The revocation notification key is always RSA. Durable attestation signs records for a
+transparency log with the TLS server key, which must be RSA. Keep ``cert_key_algorithm = rsa``
+if the verifier or the registrar sets ``durable_attestation_import``, ``transparency_log_url``
+and ``signed_attributes`` (which has a default value on the registrar); otherwise pull-mode
+attestations or agent registrations fail.
 
 Agent Configuration (``/etc/keylime/agent.conf``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1158,7 +1185,7 @@ Configuration Version History
       - Added ``shutdown_drain_timeout`` for verifier graceful shutdown; added JWT signing
         options for the v3 evidence verification API (``jwt_signing_key``,
         ``jwt_signing_key_password``, ``jwt_signing_algorithm``, ``jwt_issuer``,
-        ``jwt_expiration_seconds``)
+        ``jwt_expiration_seconds``); added ``cert_key_algorithm`` and ``cert_key_curve``
 
 For detailed information on all configuration options for each component, refer
 to the configuration files in ``/etc/keylime/`` and their inline documentation.

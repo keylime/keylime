@@ -1,17 +1,17 @@
 import datetime
 import ipaddress
 import socket
-from typing import List, Optional, Tuple
+import ssl
+from typing import Any, List, Optional, Tuple
 
+import cryptography
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.dsa import DSAPrivateKey
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
-from cryptography.hazmat.primitives.asymmetric.ed448 import Ed448PrivateKey
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
 from cryptography.x509 import Certificate, CertificateBuilder, Name
 from cryptography.x509.oid import NameOID
@@ -20,6 +20,8 @@ from keylime import config, keylime_logging
 from keylime.types import CERTIFICATE_PRIVATE_KEY_TYPES
 
 logger = keylime_logging.init_logging("ca-impl-openssl")
+
+CERT_KEY_CURVES = {"secp256r1": ec.SECP256R1(), "secp384r1": ec.SECP384R1(), "secp521r1": ec.SECP521R1()}
 
 
 def get_san_entries(
@@ -126,20 +128,60 @@ def mk_name(common_name: str) -> Name:
     )
 
 
-def mk_request(bits: int, common_name: str) -> Tuple[CertificateBuilder, RSAPrivateKey]:
+def _get_choice(option: str, *choices: str) -> str:
+    """Get a CA option that must be one of the choices; the first one is the default."""
+    value = config.get("ca", option).lower() or choices[0]
+    if value not in choices:
+        raise ValueError(f"Invalid value for [ca] {option}: '{value}', must be one of: {', '.join(choices)}")
+    return value
+
+
+def _generate_mldsa65_key() -> CERTIFICATE_PRIVATE_KEY_TYPES:
+    if int(cryptography.__version__.split(".", maxsplit=1)[0]) < 49 or ssl.OPENSSL_VERSION_INFO < (3, 5):
+        raise ValueError(
+            "[ca] cert_key_algorithm = mldsa65 requires python-cryptography 49 and OpenSSL 3.5 or newer, "
+            f"found python-cryptography {cryptography.__version__} and {ssl.OPENSSL_VERSION}"
+        )
+    # Not available in older python-cryptography versions
+    from cryptography.hazmat.primitives.asymmetric import mldsa  # pylint: disable=import-outside-toplevel
+
+    return mldsa.MLDSA65PrivateKey.generate()
+
+
+def _signing_hash(ca_privkey: CERTIFICATE_PRIVATE_KEY_TYPES) -> Any:
+    if isinstance(ca_privkey, EllipticCurvePrivateKey) and ca_privkey.key_size > 256:
+        return hashes.SHA384() if ca_privkey.key_size <= 384 else hashes.SHA512()
+    if isinstance(ca_privkey, (EllipticCurvePrivateKey, RSAPrivateKey, DSAPrivateKey)):
+        return hashes.SHA256()
+    # ML-DSA and EdDSA do not take a separate hash
+    return None
+
+
+def mk_request(bits: int, common_name: str) -> Tuple[CertificateBuilder, CERTIFICATE_PRIVATE_KEY_TYPES]:
     """
-    Create a X509 request with the given number of bits in they key.
+    Create a X509 request with a new key of the configured algorithm.
     Args:
       bits -- number of RSA key bits
       common_name -- common name in the request
     Returns a X509 request and the private key
     """
 
-    privkey = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=bits,
-        backend=default_backend(),
-    )
+    algorithm = "rsa"
+    # Revocation messages can only be signed and verified with RSA
+    if common_name != "RevocationNotifier":
+        algorithm = _get_choice("cert_key_algorithm", "rsa", "ecdsa", "mldsa65")
+
+    privkey: CERTIFICATE_PRIVATE_KEY_TYPES
+    if algorithm == "ecdsa":
+        privkey = ec.generate_private_key(CERT_KEY_CURVES[_get_choice("cert_key_curve", *CERT_KEY_CURVES)])
+    elif algorithm == "mldsa65":
+        privkey = _generate_mldsa65_key()
+    else:
+        privkey = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=bits,
+            backend=default_backend(),
+        )
 
     cert_req = x509.CertificateBuilder()
 
@@ -148,7 +190,7 @@ def mk_request(bits: int, common_name: str) -> Tuple[CertificateBuilder, RSAPriv
     return cert_req, privkey
 
 
-def mk_cacert(name: Optional[str] = None) -> Tuple[Certificate, RSAPrivateKey, RSAPublicKey]:
+def mk_cacert(name: Optional[str] = None) -> Tuple[Certificate, CERTIFICATE_PRIVATE_KEY_TYPES, Any]:
     """
     Make a CA certificate.
     Returns the certificate, private key and public key.
@@ -211,7 +253,7 @@ def mk_cacert(name: Optional[str] = None) -> Tuple[Certificate, RSAPrivateKey, R
 
     cert = cert_req.sign(
         private_key=privkey,
-        algorithm=hashes.SHA256(),
+        algorithm=_signing_hash(privkey),
         backend=default_backend(),
     )
 
@@ -225,7 +267,7 @@ def mk_signed_cert(
     serialnum: int,
     san_dns: Optional[List[str]] = None,
     san_ips: Optional[List[str]] = None,
-) -> Tuple[Certificate, RSAPrivateKey]:
+) -> Tuple[Certificate, CERTIFICATE_PRIVATE_KEY_TYPES]:
     """
     Create a CA cert + server cert + server private key.
 
@@ -247,7 +289,7 @@ def mk_signed_cert(
 
     cert_req = cert_req.serial_number(serialnum)
     cert_req = mk_cert_valid(cert_req)
-    cert_req = cert_req.issuer_name(cacert.issuer)
+    cert_req = cert_req.issuer_name(cacert.subject)
 
     # Build Subject Alternative Name entries
     san_entries: List[x509.GeneralName] = []
@@ -301,7 +343,7 @@ def mk_signed_cert(
 
     cert = cert_req.sign(
         private_key=ca_privkey,  # pyright: ignore[reportArgumentType]
-        algorithm=hashes.SHA256(),
+        algorithm=_signing_hash(ca_privkey),
         backend=default_backend(),
     )
     return cert, privkey
@@ -309,11 +351,11 @@ def mk_signed_cert(
 
 def gencrl(serials: List[int], cert: str, ca_pk: str) -> bytes:
     ca_cert = x509.load_pem_x509_certificate(cert.encode())
-    priv_key = load_pem_private_key(ca_pk.encode(), None, backend=default_backend())
+    priv_key: Any = load_pem_private_key(ca_pk.encode(), None, backend=default_backend())
     date_now = datetime.datetime.now(datetime.timezone.utc)
 
     builder = x509.CertificateRevocationListBuilder()
-    builder = builder.issuer_name(ca_cert.issuer)
+    builder = builder.issuer_name(ca_cert.subject)
     builder = builder.last_update(date_now)
     builder = builder.next_update(date_now)
 
@@ -323,9 +365,5 @@ def gencrl(serials: List[int], cert: str, ca_pk: str) -> bytes:
         cert_builder = cert_builder.revocation_date(date_now)
         builder = builder.add_revoked_certificate(cert_builder.build())
 
-    if not isinstance(
-        priv_key, (EllipticCurvePrivateKey, RSAPrivateKey, DSAPrivateKey, Ed448PrivateKey, Ed25519PrivateKey)
-    ):
-        raise ValueError(f"Unsupported key type {type(priv_key).__name__}")
-    crl = builder.sign(private_key=priv_key, algorithm=hashes.SHA256(), backend=default_backend())
+    crl = builder.sign(private_key=priv_key, algorithm=_signing_hash(priv_key), backend=default_backend())
     return crl.public_bytes(encoding=Encoding.DER)
