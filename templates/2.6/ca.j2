@@ -35,6 +35,13 @@ cert_lifetime = {{ ca.cert_lifetime }}
 # Key length in bits
 cert_bits = {{ ca.cert_bits }}
 
+# Key algorithm of newly generated certificates: rsa (default), ecdsa or mldsa65.
+# cert_bits sets the RSA key size. mldsa65 needs OpenSSL 3.5 or newer on all peers.
+cert_key_algorithm = {{ ca.cert_key_algorithm }}
+
+# Elliptic curve for ecdsa keys: secp256r1 (default), secp384r1 or secp521r1
+cert_key_curve = {{ ca.cert_key_curve }}
+
 # Certificate Revocation List (CRL) distribution address (URL)
 cert_crl_dist = {{ ca.cert_crl_dist }}
 

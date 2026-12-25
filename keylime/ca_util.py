@@ -37,12 +37,6 @@ from cryptography import exceptions as crypto_exceptions
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives.asymmetric.dsa import DSAPrivateKey
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
-from cryptography.hazmat.primitives.asymmetric.ed448 import Ed448PrivateKey
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509 import Certificate
 
@@ -113,19 +107,13 @@ def cmd_mkcert(
         fs_util.ch_dir(workingdir)
         priv = read_private(False)
         cacert = load_cert_by_path("cacert.crt")
-        ca_pk = serialization.load_pem_private_key(priv[0]["ca"], password=None, backend=default_backend())
-        if not isinstance(
-            ca_pk, (EllipticCurvePrivateKey, RSAPrivateKey, DSAPrivateKey, Ed448PrivateKey, Ed25519PrivateKey)
-        ):
-            raise Exception(
-                f"Private key of type {type(ca_pk).__name__} cannot be used for creating an x509 certificate"
-            )
+        ca_pk: Any = serialization.load_pem_private_key(priv[0]["ca"], password=None, backend=default_backend())
 
         cert, pk = ca_impl.mk_signed_cert(
             cacert, ca_pk, name, priv[0]["lastserial"] + 1, san_dns=san_dns, san_ips=san_ips
         )
 
-        with os.fdopen(os.open(f"{name}-cert.crt", os.O_WRONLY | os.O_CREAT, 0o640), "wb") as f:
+        with os.fdopen(os.open(f"{name}-cert.crt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640), "wb") as f:
             f.write(cert.public_bytes(serialization.Encoding.PEM))
 
         priv[0][name] = pk.private_bytes(
@@ -143,10 +131,10 @@ def cmd_mkcert(
 
         write_private(priv)
 
-        with os.fdopen(os.open(f"{name}-private.pem", os.O_WRONLY | os.O_CREAT, 0o640), "wb") as f:
+        with os.fdopen(os.open(f"{name}-private.pem", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640), "wb") as f:
             f.write(priv[0][name])
 
-        with os.fdopen(os.open(f"{name}-public.pem", os.O_WRONLY | os.O_CREAT, 0o640), "wb") as f:
+        with os.fdopen(os.open(f"{name}-public.pem", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640), "wb") as f:
             f.write(
                 pk.public_key().public_bytes(
                     encoding=serialization.Encoding.PEM, format=serialization.PublicFormat.SubjectPublicKeyInfo
@@ -154,15 +142,11 @@ def cmd_mkcert(
             )
 
         cc = load_cert_by_path(f"{name}-cert.crt")
-        pubkey = cacert.public_key()
-        assert isinstance(pubkey, rsa.RSAPublicKey)
-        assert cc.signature_hash_algorithm is not None
-        pubkey.verify(
-            cc.signature,
-            cc.tbs_certificate_bytes,
-            padding.PKCS1v15(),
-            cc.signature_hash_algorithm,
-        )
+        try:
+            cc.verify_directly_issued_by(cacert)
+        except ValueError as e:
+            # The types of the CA key and the CA certificate differ
+            raise crypto_exceptions.InvalidSignature from e
 
         logger.info("Created certificate for name %s successfully in %s", name, workingdir)
     except crypto_exceptions.InvalidSignature:
@@ -197,13 +181,15 @@ def cmd_init(workingdir: str) -> None:
     try:
         fs_util.ch_dir(workingdir)
 
+        # Fails on invalid options, so do it before removing existing files
+        cacert, ca_pk, _ = ca_impl.mk_cacert()  # pylint: disable=W0632
+
         rmfiles("*.pem")
         rmfiles("*.crt")
         rmfiles("*.zip")
         rmfiles("*.der")
         rmfiles("private.yml")
 
-        cacert, ca_pk, _ = ca_impl.mk_cacert()  # pylint: disable=W0632
         priv = read_private(False)
 
         # write out keys
@@ -242,15 +228,7 @@ def cmd_init(workingdir: str) -> None:
 
         # Sanity checks...
         cac = load_cert_by_path("cacert.crt")
-        pubkey = cacert.public_key()
-        assert isinstance(pubkey, rsa.RSAPublicKey)
-        assert cac.signature_hash_algorithm is not None
-        pubkey.verify(
-            cac.signature,
-            cac.tbs_certificate_bytes,
-            padding.PKCS1v15(),
-            cac.signature_hash_algorithm,
-        )
+        cac.verify_directly_issued_by(cacert)
 
         logger.info("CA certificate created successfully in %s", workingdir)
     except crypto_exceptions.InvalidSignature:
@@ -391,7 +369,7 @@ def write_private(inp: Tuple[Dict[str, Any], str]) -> None:
     towrite = {"salt": salt, "priv": ciphertext}
 
     mask = os.umask(0o037)
-    with os.fdopen(os.open("private.yml", os.O_WRONLY | os.O_CREAT, 0o640), "w", encoding="utf-8") as f:
+    with os.fdopen(os.open("private.yml", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640), "w", encoding="utf-8") as f:
         yaml.dump(towrite, f, Dumper=SafeDumper)
     os.umask(mask)
 

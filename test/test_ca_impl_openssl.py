@@ -2,16 +2,19 @@ import ipaddress
 import os
 import sys
 import unittest
+from configparser import RawConfigParser
 from datetime import timedelta
 from pathlib import Path
-from test.ca_test_env import CA_TEST_ENV
+from test.ca_test_env import CA_TEST_ENV, cert_key_env, requires_mldsa65
 from unittest import mock
 
 from cryptography import exceptions as crypto_exceptions
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from cryptography.x509 import CRLDistributionPoints, SubjectAlternativeName
-from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from cryptography.x509 import CRLDistributionPoints, SubjectAlternativeName, load_der_x509_crl
+from cryptography.x509.oid import NameOID, SignatureAlgorithmOID
 
 from keylime import ca_impl_openssl
 
@@ -305,6 +308,7 @@ class TestCaConfigMapping(unittest.TestCase):
             self.assertEqual(ca_pubkey.key_size, 3072)
 
             cert, privkey = ca_impl_openssl.mk_signed_cert(ca_cert, ca_pk, "server", 8)
+            assert isinstance(privkey, RSAPrivateKey)
             self.assertEqual(privkey.key_size, 3072)
             self.assertIsNotNone(cert)
 
@@ -317,6 +321,62 @@ class TestCaConfigMapping(unittest.TestCase):
         (ca_cert, _, _) = ca_impl_openssl.mk_cacert()
         crl_dist = ca_cert.extensions.get_extension_for_class(CRLDistributionPoints).value[0].full_name[0].value
         self.assertEqual(crl_dist, CA_TEST_ENV["KEYLIME_CA_CERT_CRL_DIST"])
+
+
+class TestCertKeyAlgorithm(unittest.TestCase):
+    def _generate(self, hash_name):
+        """Generate a CA, a certificate and a CRL, check their signatures and return the two private keys."""
+        ca_cert, ca_key, ca_pubkey = ca_impl_openssl.mk_cacert()
+        cert, key = ca_impl_openssl.mk_signed_cert(ca_cert, ca_key, "server", 2)
+        ca_key_pem = ca_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        ca_cert_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+        crl = load_der_x509_crl(ca_impl_openssl.gencrl([2], ca_cert_pem.decode(), ca_key_pem.decode()))
+
+        ca_cert.verify_directly_issued_by(ca_cert)
+        cert.verify_directly_issued_by(ca_cert)
+        self.assertTrue(crl.is_signature_valid(ca_pubkey))
+        for signed in (ca_cert, cert, crl):
+            self.assertEqual(getattr(signed.signature_hash_algorithm, "name", None), hash_name)
+        self.assertEqual(cert.public_key(), key.public_key())
+        return ca_key, key
+
+    def test_default_is_rsa(self):
+        blank = cert_key_env("")
+        with mock.patch.dict(os.environ), mock.patch("keylime.config.get_config", return_value=RawConfigParser()):
+            for name in blank:
+                del os.environ[name]
+            for case, env in (("absent", {}), ("blank", blank)):
+                with self.subTest(case), mock.patch.dict(os.environ, env):
+                    for key in self._generate("sha256"):
+                        assert isinstance(key, RSAPrivateKey)
+                        self.assertEqual(key.key_size, 2048)
+
+    def test_ecdsa(self):
+        for algorithm, curve, expected_curve, hash_name in (
+            ("ecdsa", "", "secp256r1", "sha256"),
+            ("ECDSA", "SECP384R1", "secp384r1", "sha384"),
+            ("ecdsa", "secp521r1", "secp521r1", "sha512"),
+        ):
+            with self.subTest(expected_curve), mock.patch.dict(os.environ, cert_key_env(algorithm, curve)):
+                for key in self._generate(hash_name):
+                    assert isinstance(key, EllipticCurvePrivateKey)
+                    self.assertEqual(key.curve.name, expected_curve)
+
+    @requires_mldsa65
+    def test_mldsa65(self):
+        with mock.patch.dict(os.environ, cert_key_env("mldsa65")):
+            for key in self._generate(None):
+                self.assertEqual(type(key).__name__, "MLDSA65PrivateKey")
+
+    def test_rsa_ca_signs_ecdsa_certificate(self):
+        ca_cert, ca_key, _ = ca_impl_openssl.mk_cacert()
+        with mock.patch.dict(os.environ, cert_key_env("ecdsa", "secp384r1")):
+            cert, key = ca_impl_openssl.mk_signed_cert(ca_cert, ca_key, "server", 2)
+        self.assertIsInstance(key, EllipticCurvePrivateKey)
+        self.assertEqual(cert.signature_algorithm_oid, SignatureAlgorithmOID.RSA_WITH_SHA256)
+        cert.verify_directly_issued_by(ca_cert)
 
 
 if __name__ == "__main__":
