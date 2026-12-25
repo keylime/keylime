@@ -173,4 +173,5 @@ tpm_identity = {{ registrar.tpm_identity }}
 # "warn": log a warning and re-encode the certificate with the more-forgiving fallback parser (the default)
 # "reject": log an error and refuse to accept the certificate
 # "ignore": silently re-encode the certificate without logging a message
+# This also applies to CA certificates in the TPM trust store, but for them "reject" only logs a warning, like "warn".
 malformed_cert_action = {{ registrar.malformed_cert_action }}
