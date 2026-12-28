@@ -147,7 +147,9 @@ class PersistableModelMeta(BasicModelMeta):
 
         _nullable = opts.get("nullable", False)
         primary_key = opts.get("primary_key", False)
-        column_kwargs = opts.get("column_kwargs", {})
+        # Pop (not get) so column_kwargs reaches the superclass once: **opts would otherwise
+        # repeat the explicit keyword and raise "got multiple values for keyword argument".
+        column_kwargs = opts.pop("column_kwargs", {})
 
         if primary_key and "_id" in [
             name for (name, _, _) in cls.schema_helpers_used
