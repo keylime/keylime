@@ -116,7 +116,7 @@ class TestConfig(unittest.TestCase):
 
     def test_setup_drops_cache_from_other_modules(self):
         """A parser cached before this class runs must not hide the fixture."""
-        config._config = {"verifier": RawConfigParser()}
+        config._config = {"verifier": RawConfigParser()}  # pylint: disable=protected-access
         self._reset_config()
         config.CONFIG_FILES = {"verifier": [os.path.join(CONFIG_DIR, "verifier.conf")]}
         config.CONFIG_ENV = {"verifier": ""}
