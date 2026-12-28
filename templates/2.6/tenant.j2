@@ -58,6 +58,12 @@ trusted_server_ca = {{ tenant.trusted_server_ca }}
 # located in this directory.
 tpm_cert_store = {{ tenant.tpm_cert_store }}
 
+# The action to take when CA certificates in 'tpm_cert_store' do not conform to strict ASN.1 DER encoding rules and have
+# to be re-encoded by a fallback parser. They are trusted in either case.
+# "warn": log one warning naming the files (the default)
+# "ignore": do not log a message
+malformed_cert_action = {{ tenant.malformed_cert_action }}
+
 # Maximum size of the payload in bytes. The value should match the 'secure_size'
 # option in the agent configuration
 max_payload_size = {{ tenant.max_payload_size }}

@@ -683,7 +683,11 @@ class Tenant:
                     "No EK cert provided, require_ek_cert option in config set to True for %s", self.agent_fid_str
                 )
                 return False
-            elif not self.tpm_instance.verify_ek(base64.b64decode(ekcert), config.get("tenant", "tpm_cert_store")):
+            elif not self.tpm_instance.verify_ek(
+                base64.b64decode(ekcert),
+                config.get("tenant", "tpm_cert_store"),
+                config.get("tenant", "malformed_cert_action"),
+            ):
                 logger.warning("Invalid EK certificate for %s", self.agent_fid_str)
                 return False
 

@@ -762,6 +762,10 @@ Tenant Configuration (``/etc/keylime/tenant.conf``)
       - ``/var/lib/keylime/tpm_cert_store``
       - 2.0
       - ``KEYLIME_TENANT_TPM_CERT_STORE``
+    * - ``malformed_cert_action``
+      - ``warn``
+      - 2.6
+      - ``KEYLIME_TENANT_MALFORMED_CERT_ACTION``
     * - ``max_payload_size``
       - ``1048576``
       - 2.0
@@ -1158,7 +1162,7 @@ Configuration Version History
       - Added ``shutdown_drain_timeout`` for verifier graceful shutdown; added JWT signing
         options for the v3 evidence verification API (``jwt_signing_key``,
         ``jwt_signing_key_password``, ``jwt_signing_algorithm``, ``jwt_issuer``,
-        ``jwt_expiration_seconds``)
+        ``jwt_expiration_seconds``); added ``malformed_cert_action`` for tenant
 
 For detailed information on all configuration options for each component, refer
 to the configuration files in ``/etc/keylime/`` and their inline documentation.

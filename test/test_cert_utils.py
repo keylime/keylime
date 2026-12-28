@@ -2,18 +2,23 @@ import base64
 import datetime
 import logging
 import os
+import ssl
 import unittest
+from unittest import mock
 
 import cryptography
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import NameOID
 from pyasn1.codec.der import encoder
 from pyasn1.type import char, univ
 from pyasn1_modules import rfc4108
 
 from keylime import cert_utils, tpm_ek_ca
+from keylime.tenant import Tenant
+from keylime.tpm.tpm_main import Tpm
 
 CERT_STORE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tpm_cert_store"))
 
@@ -425,3 +430,80 @@ VMuvlCzEwd8V/FIw"""
         self.assertTrue(result)
         self.assertTrue(any("seems to have come from a TPM" in msg for msg in log.output))
         self.assertFalse(any(record.levelno >= logging.WARNING for record in log.records))
+
+
+class Malformed_CA_Certs_Test(unittest.TestCase):
+    """Issue #1559: malformed CA certificates in the trust store are reported once, by name, and stay trusted."""
+
+    WARNING = (
+        "CA certificate(s) %s may not conform to strict ASN.1 DER encoding rules and were re-encoded before "
+        "parsing by python-cryptography"
+    )
+
+    def setUp(self):
+        # Start like a new process, which has not checked any CA certificate yet
+        patcher = mock.patch.object(cert_utils, "_checked_ca_certs", set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.stock_certs = tpm_ek_ca.cert_loader(CERT_STORE_DIR)
+        # This root is self-signed, so it can be verified against itself
+        self.root = cert_utils.x509_pem_cert(self.stock_certs[f"{CERT_STORE_DIR}/INTEL_RT.pem"])
+        # Only the fallback parser accepts trailing data
+        self.malformed_root = ssl.DER_cert_to_PEM_cert(self.root.public_bytes(Encoding.DER) + b"\0")
+
+    def _verify_root(self, trusted_certs, *args):
+        """Return the result of verify_cert() and the warnings it logged."""
+        with mock.patch("keylime.tpm_ek_ca.cert_loader", return_value=trusted_certs):
+            with self.assertLogs("keylime.cert_utils", level="DEBUG") as log:
+                result = cert_utils.verify_cert(self.root, "store", "EK", *args)
+        return result, [record.getMessage() for record in log.records if record.levelno == logging.WARNING]
+
+    def test_stock_store_warns_once(self):
+        malformed = ["NTC1", "NTC2", "NUVO_0100", "NUVO_1110", "NUVO_1111", "NUVO_2110", "NUVO_2111"]
+        names = ", ".join(f"'{CERT_STORE_DIR}/{name}.pem'" for name in malformed)
+
+        self.assertEqual(self._verify_root(self.stock_certs), (True, [self.WARNING % names]))
+        self.assertEqual(self._verify_root(self.stock_certs), (True, []))
+
+    def test_malformed_ca_is_trusted_for_every_action(self):
+        for action, warns in (("warn", True), ("reject", True), ("", True), ("ignore", False)):
+            with self.subTest(action=action):
+                expected = [self.WARNING % f"'{action}.pem'"] if warns else []
+                self.assertEqual(self._verify_root({f"{action}.pem": self.malformed_root}, action), (True, expected))
+
+    def test_new_or_changed_malformed_ca_is_reported_alone(self):
+        certs = {"first.pem": self.malformed_root}
+        self.assertEqual(self._verify_root(certs), (True, [self.WARNING % "'first.pem'"]))
+        certs["second.pem"] = self.malformed_root
+        self.assertEqual(self._verify_root(certs), (True, [self.WARNING % "'second.pem'"]))
+        certs["first.pem"] += "\n"
+        self.assertEqual(self._verify_root(certs), (True, [self.WARNING % "'first.pem'"]))
+
+    def test_unparseable_file_is_not_reported_as_malformed(self):
+        result, warnings = self._verify_root({"garbage.pem": "garbage"})
+        self.assertFalse(result)
+        self.assertEqual(len(warnings), 2, msg=warnings)
+        self.assertIn("Failed to parse certificate file garbage.pem with python-cryptography", warnings[0])
+        self.assertIn("Ignoring certificate file garbage.pem due to error", warnings[1])
+
+    def test_x509_pem_cert_still_warns(self):
+        with self.assertLogs("keylime.cert_utils", level="WARNING") as log:
+            cert_utils.x509_pem_cert(self.malformed_root)
+        self.assertIn("Failed to parse PEM data with python-cryptography", log.output[0])
+
+    @mock.patch("keylime.cert_utils.verify_cert")
+    def test_verify_ek_warns_by_default(self, mock_verify_cert):
+        for verify_ek in (cert_utils.verify_ek, Tpm.verify_ek):
+            verify_ek(self.root.public_bytes(Encoding.DER), "store")
+            mock_verify_cert.assert_called_with(self.root, "store", "EK", "warn")
+
+    @mock.patch("keylime.cert_utils.verify_cert", return_value=True)
+    @mock.patch("keylime.config.getboolean", return_value=True)
+    @mock.patch("keylime.config.get", side_effect=lambda component, option: f"{component}.{option}")
+    def test_tenant_uses_its_own_option(self, _mock_get, _mock_getboolean, mock_verify_cert):
+        ekcert = base64.b64encode(self.root.public_bytes(Encoding.DER)).decode()
+        self.assertTrue(Tenant.check_ek(mock.Mock(tpm_instance=Tpm()), ekcert))
+        mock_verify_cert.assert_called_once_with(
+            self.root, "tenant.tpm_cert_store", "EK", "tenant.malformed_cert_action"
+        )

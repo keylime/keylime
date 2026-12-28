@@ -284,6 +284,18 @@ DueRMS6lblvRKiZgmGAg7YaKOkOaEmVDMQ+fTo2Po7hI5wc=
                 expected_names = "'ekcert', 'iak_cert', 'idevid_cert' and 'mtls_cert'"
                 self.assertEqual(expected_names, cert_names)
 
+    @patch("keylime.models.registrar.registrar_agent.cert_utils.verify_cert", return_value=True)
+    @patch("keylime.config.get", side_effect=lambda component, option: f"{component}.{option}")
+    def test_check_cert_trust_status_uses_registrar_option(self, _mock_config, mock_verify_cert):
+        """Test that the trust check handles malformed CA certificates according to the registrar config."""
+        agent = self.create_mock_registrar_agent()
+        agent.changes = {"iak_cert": self.compliant_wrapped_cert}
+
+        RegistrarAgent._check_cert_trust_status(agent, "iak_cert", "IAK")
+        mock_verify_cert.assert_called_once_with(
+            self.compliant_wrapped_cert, "tenant.tpm_cert_store", "IAK", "registrar.malformed_cert_action"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

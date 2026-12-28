@@ -19,6 +19,11 @@
             "add": {
                 "max_workers": "16"
             }
+        },
+        "tenant": {
+            "add": {
+                "malformed_cert_action": "warn"
+            }
         }
     }
 }
