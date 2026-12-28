@@ -97,34 +97,35 @@ class WebhookNotificationManager:
 
                             raise ssl_error from ssl_error
                         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-                            # During shutdown, only suppress errors on the final attempt after all retries exhausted
-                            if is_shutdown_mode and i == max_retries - 1:
-                                logger.warning(
-                                    "Final attempt to send revocation notification failed during shutdown: %s", e
-                                )
+                            logger.warning(
+                                "Unable to send revocation notification (attempt %d/%d): %s", i + 1, max_retries, e
+                            )
+                        else:
+                            if res.status_code in [200, 202]:
+                                if is_shutdown_mode:
+                                    logger.info("Successfully sent revocation notification during shutdown")
                                 return
-                            # Otherwise, let the retry logic handle it
-                            raise e
 
-                        if res and res.status_code in [200, 202]:
-                            if is_shutdown_mode:
-                                logger.info("Successfully sent revocation notification during shutdown")
-                            break
+                            logger.debug(
+                                "Unable to publish revocation message %d times via webhook. "
+                                "Server returned status code: %s",
+                                i + 1,
+                                res.status_code,
+                            )
 
-                        logger.debug(
-                            "Unable to publish revocation message %d times via webhook, "
-                            "trying again in %d seconds. "
-                            "Server returned status code: %s",
-                            i + 1,
-                            next_retry,
-                            res.status_code,
-                        )
-
+                    if i < max_retries - 1:
                         # During shutdown, use shorter retry intervals to complete faster
                         if is_shutdown_mode:
                             next_retry = min(next_retry, 2.0)  # Cap retry interval during shutdown
 
                         time.sleep(next_retry)
+
+                if is_shutdown_mode:
+                    logger.warning(
+                        "Failed to send revocation notification during shutdown after %d attempts", max_retries
+                    )
+                else:
+                    logger.error("Failed to send revocation notification after %d attempts", max_retries)
 
             except Exception as e:
                 # Only suppress errors during final shutdown phase and log appropriately
