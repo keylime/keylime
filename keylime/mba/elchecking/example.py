@@ -305,10 +305,17 @@ class Example(policies.Policy):
         if not has_secureboot and not refstate["dbx"]:
             dbx_test = tests.OnceTest(tests.AcceptAll())
         else:
+            # dbx can hold several signature lists (EFI_CERT_SHA256 and EFI_CERT_X509), and the
+            # required entries may be spread over them. Both GUID spellings are accepted (tpm2-tools < 5.2).
             dbx_test = tests.OnceTest(
-                tests.Or(
-                    tests.KeySuperset("2616c4c1-4c50-9240-aca9-41f936934328", sigs_strip0x(refstate["dbx"])),
-                    tests.KeySuperset("c1c41626-504c-4092-aca9-41f936934328", sigs_strip0x(refstate["dbx"])),
+                tests.KeySupersetMulti(
+                    [
+                        "a159c0a5-e494-a74a-87b5-ab155c2bf072",
+                        "2616c4c1-4c50-9240-aca9-41f936934328",
+                        "a5c059a1-94e4-4aa7-87b5-ab155c2bf072",
+                        "c1c41626-504c-4092-aca9-41f936934328",
+                    ],
+                    sigs_strip0x(refstate["dbx"]),
                 )
             )
 

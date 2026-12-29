@@ -631,6 +631,51 @@ class KeySuperset(TupleTest):
         )
 
 
+class KeySupersetMulti(Test):
+    """Tests that the signature lists of the given types together contain at least certain keys
+
+    The subject is a list of signature lists (EFI_SIGNATURE_LIST), each a dict with
+    SignatureType and Keys.  A UEFI signature database can hold several lists, also
+    several of the same type, so the required keys may be spread over several lists.
+    The Keys of all lists whose SignatureType is in sig_types are collected and must
+    contain every required key.  Lists of other types are skipped."""
+
+    def __init__(self, sig_types: typing.Iterable[str], keys: typing.Iterable[Signature]):
+        super().__init__()
+        self.sig_types = tuple(sig_types)
+        list(map(type_test(str), self.sig_types))
+        self.keys_test = SupersetOfDicts(list(keys), ("SignatureOwner", "SignatureData"))
+
+    def why_not(self, globs: Globals, subject: Data) -> str:
+        if not isinstance(subject, list):
+            return "is not a list"
+        collected: typing.List[Data] = []
+        matched = False
+        for idx, sig_list in enumerate(subject):
+            if not isinstance(sig_list, dict):
+                return f"[{idx}] is not a dict"
+            if "SignatureType" not in sig_list:
+                return f"[{idx}] has no 'SignatureType' field"
+            sig_type = sig_list["SignatureType"]
+            if not isinstance(sig_type, str):
+                return f"[{idx}] SignatureType is not a str"
+            if sig_type not in self.sig_types:
+                continue
+            if "Keys" not in sig_list:
+                return f"[{idx}] has no 'Keys' field"
+            keys = sig_list["Keys"]
+            if not isinstance(keys, list):
+                return f"[{idx}] Keys is not a list"
+            matched = True
+            collected.extend(keys)
+        if not matched and self.keys_test.reqs:
+            return f"has no signature list with SignatureType in {list(self.sig_types)}"
+        reason = self.keys_test.why_not(globs, collected)
+        if reason:
+            return "Keys " + reason
+        return ""
+
+
 class OnceTest(Test):
     """Tests that only works once"""
 
