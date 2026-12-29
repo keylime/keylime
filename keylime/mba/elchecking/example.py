@@ -307,8 +307,14 @@ class Example(policies.Policy):
         else:
             dbx_test = tests.OnceTest(
                 tests.Or(
-                    tests.KeySuperset("2616c4c1-4c50-9240-aca9-41f936934328", sigs_strip0x(refstate["dbx"])),
-                    tests.KeySuperset("c1c41626-504c-4092-aca9-41f936934328", sigs_strip0x(refstate["dbx"])),
+                    tests.KeySupersetMulti(
+                        ["a159c0a5-e494-a74a-87b5-ab155c2bf072", "2616c4c1-4c50-9240-aca9-41f936934328"],
+                        sigs_strip0x(refstate["dbx"]),
+                    ),
+                    tests.KeySupersetMulti(
+                        ["a5c059a1-94e4-4aa7-87b5-ab155c2bf072", "c1c41626-504c-4092-aca9-41f936934328"],
+                        sigs_strip0x(refstate["dbx"]),
+                    ),
                 )
             )
 

@@ -631,6 +631,32 @@ class KeySuperset(TupleTest):
         )
 
 
+class KeySupersetMulti(Test):
+    """Tests that the Keys of all signature lists of the given types, taken together, contain certain members
+
+    A signature database consists of zero or more signature lists (UEFI 2.10, section 32.4.1), so the required keys
+    can be spread over several lists of the same type. Lists of a type that is not in sig_types are ignored."""
+
+    def __init__(self, sig_types: typing.Iterable[str], keys: typing.Iterable[Signature]):
+        self.sig_types = set(sig_types)
+        self.superset = SupersetOfDicts(keys, ("SignatureOwner", "SignatureData"))
+
+    def why_not(self, globs: Globals, subject: Data) -> str:
+        if not isinstance(subject, list):
+            return "is not a list"
+        combined: typing.List[Data] = []
+        for elt in subject:
+            if not isinstance(elt, dict):
+                return f"member {elt} is not a dict"
+            if elt.get("SignatureType") not in self.sig_types:
+                continue
+            keys = elt.get("Keys")
+            if not isinstance(keys, list):
+                return f"Keys of member {elt!r} is not a list"
+            combined.extend(keys)
+        return self.superset.why_not(globs, combined)
+
+
 class OnceTest(Test):
     """Tests that only works once"""
 
