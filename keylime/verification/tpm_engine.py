@@ -726,6 +726,21 @@ class TPMEngine(VerificationEngine):
                     "Extended auth token for agent '%s' (session %s) until %s", self.agent_id, session_id, new_expiry
                 )
 
+    def _clear_agent_failure_cause(self) -> None:
+        """Clear the agent-level failure cause recorded for the latest attestation"""
+        self.attestation.agent.last_event_id = None
+        self.attestation.agent.severity_level = None
+
+    def _record_agent_failure_cause(self, failure: Any) -> None:
+        """Record the latest failure's cause on the agent, clearing any stale cause first"""
+        self._clear_agent_failure_cause()
+
+        if failure.highest_severity_event is not None:
+            self.attestation.agent.last_event_id = failure.highest_severity_event.event_id
+
+        if failure.highest_severity is not None:
+            self.attestation.agent.severity_level = failure.highest_severity.severity
+
     def _process_results(self, failure: Any) -> None:
         ima_log_item = self._select_ima_log_item()
 
@@ -747,9 +762,9 @@ class TPMEngine(VerificationEngine):
 
                 self.attestation.agent.accept_attestations = True
 
-                if not had_failures:
-                    self.attestation.agent.consecutive_attestation_failures = 0
-                elif config.getboolean("verifier", "auto_recover_attestation_failures", fallback=False):
+                if not had_failures or config.getboolean(
+                    "verifier", "auto_recover_attestation_failures", fallback=False
+                ):
                     self.attestation.agent.consecutive_attestation_failures = 0
                 else:
                     logger.info(
@@ -761,6 +776,10 @@ class TPMEngine(VerificationEngine):
             else:
                 self.attestation.agent.consecutive_attestation_failures = 0
                 self.attestation.agent.accept_attestations = True
+
+            # The failure cause describes the latest attestation, so a pass clears it even
+            # when blocked recovery above leaves consecutive_attestation_failures untouched.
+            self._clear_agent_failure_cause()
 
             # Update operational state to GET_QUOTE if not already set
             # This ensures the agent shows as actively attesting in status queries
@@ -788,6 +807,8 @@ class TPMEngine(VerificationEngine):
                 self.attestation.agent.consecutive_attestation_failures = 1
             else:
                 self.attestation.agent.consecutive_attestation_failures += 1
+
+            self._record_agent_failure_cause(failure)
 
             # In pull mode, disable attestations immediately on failure (verifier controls attestation cadence)
             # In push mode, allow agent to retry with exponential backoff until token expires
