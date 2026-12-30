@@ -550,9 +550,10 @@ class TestAuthSessionReceivePop(unittest.TestCase):
         """Clean up after tests."""
         cleanup_global_shared_memory()
 
+    @patch("keylime.models.verifier.auth_session.tpm2_objects.check_ak_attributes")
     @patch("keylime.models.verifier.auth_session.Tpm")
     @patch("keylime.models.verifier.auth_session.config")
-    def test_receive_pop_success(self, mock_config, mock_tpm):
+    def test_receive_pop_success(self, mock_config, mock_tpm, _mock_check_ak):
         """Test successful receive_pop."""
         # Mock config
         mock_config.getint.return_value = 3600  # session lifetime
