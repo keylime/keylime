@@ -19,6 +19,12 @@
             "add": {
                 "max_workers": "16"
             }
+        },
+        "ca": {
+            "add": {
+                "cert_key_algorithm": "rsa",
+                "cert_key_curve": "secp256r1"
+            }
         }
     }
 }
