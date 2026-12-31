@@ -578,3 +578,15 @@ def validate_runtime_policy(runtime_policy: RuntimePolicyType) -> None:
 def empty_policy() -> RuntimePolicyType:
     """Return an empty runtime policy."""
     return copy.deepcopy(EMPTY_RUNTIME_POLICY)
+
+
+def requires_ima(runtime_policy: Optional[RuntimePolicyType]) -> bool:
+    """Return True if the runtime policy is not the empty one, so the IMA log must be verified"""
+    if not runtime_policy:
+        return False
+    generator = runtime_policy.get("meta", {}).get("generator", RUNTIME_POLICY_GENERATOR.Unknown)
+    if generator != RUNTIME_POLICY_GENERATOR.EmptyAllowList:
+        return True
+    # Do not trust the marker alone: a policy with content must be verified
+    content = [runtime_policy.get(k) for k in ("digests", "excludes", "keyrings", "ima-buf", "verification-keys")]
+    return any(content) or bool(runtime_policy.get("ima", {}).get("dm_policy"))
