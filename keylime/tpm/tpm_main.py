@@ -300,14 +300,14 @@ class Tpm:
     @staticmethod
     def _tpm2_checkquote(
         aikTpmFromRegistrar: str, quote: str, nonce: str, hash_alg: str, compressed: bool
-    ) -> Tuple[Dict[int, str], str]:
+    ) -> Tuple[Dict[int, str], Optional[str]]:
         """Write the files from data returned from tpm2_quote for running tpm2_checkquote
         :param aikTpmFromRegistrar: AIK used to generate the quote and is needed for verifying it now.
         :param quote: quote data in the format 'r<b64-compressed-quoteblob>:<b64-compressed-sigblob>:<b64-compressed-pcrblob>
         :param nonce: nonce that was used to create the quote
         :param hash_alg: the hash algorithm that was used
         :param compressed: if the quote data is compressed with zlib or not
-        :returns: Returns the 'retout' from running tpm2_checkquote and True in case of success, None and False in case of error.
+        :returns: (pcrs_dict, None) on success, ({}, error) on failure. The error is never empty.
         This function throws an Exception on bad input.
         """
         aikFromRegistrar = tpm2_objects.pubkey_from_tpm2b_public(
@@ -323,9 +323,10 @@ class Tpm:
             pcrs_dict = tpm_util.checkquote(aikFromRegistrar, nonce, sigblob, quoteblob, pcrblob, hash_alg)
         except Exception as e:
             logger.exception("Error verifying quote")
-            return {}, str(e)
+            # Some exceptions (e.g. InvalidSignature) have an empty message
+            return {}, str(e) or f"{type(e).__name__} raised while verifying the quote"
 
-        return pcrs_dict, ""
+        return pcrs_dict, None
 
     @staticmethod
     def __check_ima(
@@ -687,7 +688,7 @@ class Tpm:
 
         # First and foremost, the quote needs to be validated
         pcrs_dict, err = Tpm._tpm2_checkquote(aikTpmFromRegistrar, quote, nonce, str(hash_alg), compressed)
-        if err:
+        if err is not None:
             # If the quote validation fails we will skip all other steps therefore this failure is irrecoverable.
             failure.add_event("quote_validation", {"message": "Quote data validation", "error": err}, False)
             return failure
