@@ -339,6 +339,8 @@ class TestTpm2Objects(unittest.TestCase):
         retDict = unmarshal_tpms_attest(tpms_attest)
         self.assertEqual(retDict["clockInfo"], {"clock": 1284787942, "resetCount": 3, "restartCount": 0, "safe": 1})
         self.assertEqual(retDict["extraData"].hex(), "4169354d35536a596a6e6b797634503769744831")
+        # sha256 bank, PCR 16
+        self.assertEqual(retDict["attested.quote.pcrSelect"], [(0x000B, 1 << 16)])
         self.assertEqual(
             retDict["attested.quote.pcrDigest"].hex(),
             "6d4d3749132f6257172164cd5ff3135f447973d4a5c84e018901f6753705b701",

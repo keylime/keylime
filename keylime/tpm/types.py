@@ -1,5 +1,5 @@
 import sys
-from typing import Dict
+from typing import Dict, List, Tuple
 
 if sys.version_info >= (3, 8):
     from typing import TypedDict
@@ -12,6 +12,7 @@ TpmsAttestType = TypedDict(
     {
         "extraData": bytes,
         "clockInfo": Dict[str, int],
+        "attested.quote.pcrSelect": List[Tuple[int, int]],
         "attested.quote.pcrDigest": bytes,
     },
 )

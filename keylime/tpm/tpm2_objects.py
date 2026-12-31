@@ -1,6 +1,6 @@
 import hashlib
 import struct
-from typing import Any, Dict, Tuple, Union, cast
+from typing import Any, Dict, List, Tuple, Union, cast
 
 import cryptography.hazmat.primitives.asymmetric.ec as crypto_ec
 from cryptography.hazmat.backends import default_backend
@@ -531,16 +531,24 @@ def unmarshal_tpms_clock_info(clock_info: bytes) -> Dict[str, int]:
     return {"clock": clock, "resetCount": resetCount, "restartCount": restartCount, "safe": safe}
 
 
-def unmarshal_tpms_quote_info(tpms_quote_info: bytes) -> bytes:
+def unmarshal_tpms_quote_info(tpms_quote_info: bytes) -> Tuple[List[Tuple[int, int]], bytes]:
+    """Return the PCR selection as [(hash_alg, pcr_mask)] and the PCR digest"""
     # TPMS_QUOTE_INFO: TPML_PCR_SELECTION
-    _, sz = unmarshal_tpml_pcr_selection(tpms_quote_info)
-    o = sz
+    (count,) = struct.unpack_from(">I", tpms_quote_info, 0)
+    o = 4
+    pcr_selection: List[Tuple[int, int]] = []
+    for _ in range(0, count):
+        hash_alg, size_of_select = struct.unpack_from(">HB", tpms_quote_info, o)
+        o = o + 3
+        (select,) = struct.unpack_from(f"{size_of_select}s", tpms_quote_info, o)
+        o = o + size_of_select
+        pcr_selection.append((hash_alg, int.from_bytes(select, "little")))
     # TPMS_QUOTE_INFO: TPM2B_DIGEST
     (sz,) = struct.unpack_from(">H", tpms_quote_info, o)
     o = o + 2
     (pcrDigest,) = struct.unpack_from(f"{sz}s", tpms_quote_info, o)
 
-    return bytes(pcrDigest)
+    return pcr_selection, bytes(pcrDigest)
 
 
 def unmarshal_tpms_attest(tpms_attest: bytes) -> TpmsAttestType:
@@ -563,11 +571,12 @@ def unmarshal_tpms_attest(tpms_attest: bytes) -> TpmsAttestType:
     o = o + 17
     # UINT64
     o = o + 8
-    pcrDigest = unmarshal_tpms_quote_info(tpms_attest[o:])
+    pcrSelect, pcrDigest = unmarshal_tpms_quote_info(tpms_attest[o:])
 
     return {
         "clockInfo": clock_info,
         "extraData": bytes(extradata),
+        "attested.quote.pcrSelect": pcrSelect,
         "attested.quote.pcrDigest": pcrDigest,
     }
 
@@ -575,25 +584,6 @@ def unmarshal_tpms_attest(tpms_attest: bytes) -> TpmsAttestType:
 def get_tpms_attest_clock_info(tpms_attest: bytes) -> Dict[str, int]:
     retDict = unmarshal_tpms_attest(tpms_attest)
     return retDict["clockInfo"]
-
-
-def unmarshal_tpms_pcr_selection(tpms_pcr_selection: bytes) -> Tuple[int, int, int]:
-    hash_alg, size_of_select = struct.unpack_from(">HB", tpms_pcr_selection, 0)
-    (select,) = struct.unpack_from(f"{size_of_select}s", tpms_pcr_selection, 3)
-    return hash_alg, select, 3 + size_of_select
-
-
-def unmarshal_tpml_pcr_selection(tpml_pcr_selection: bytes) -> Tuple[Dict[int, int], int]:
-    (count,) = struct.unpack_from(">I", tpml_pcr_selection, 0)
-    o = 4
-
-    selections: Dict[int, int] = {}
-    for _ in range(0, count):
-        hash_alg, select, sz = unmarshal_tpms_pcr_selection(tpml_pcr_selection[o:])
-        selections[hash_alg] = select
-        o = o + sz
-
-    return selections, o
 
 
 def tpms_ecc_point_marshal(public_key: EllipticCurvePublicKey) -> bytes:
