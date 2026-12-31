@@ -52,6 +52,13 @@ class TestKeySupersetMulti(unittest.TestCase):
         self.assertIn("is not a dict", test.why_not({}, ["abc"]))
         self.assertIn("is not a list", test.why_not({}, [{"SignatureType": SHA256, "Keys": "abc"}]))
 
+    def test_unhashable_or_missing_signature_type_is_rejected(self) -> None:
+        test = tests.KeySupersetMulti([SHA256], [KEY_A])
+        for bad in ([], {}, None, 5):
+            with self.subTest(signature_type=bad):
+                self.assertIn("is not a str", test.why_not({}, [{"SignatureType": bad, "Keys": []}]))
+        self.assertIn("is not a str", test.why_not({}, [{"Keys": []}]))
+
 
 if __name__ == "__main__":
     unittest.main()

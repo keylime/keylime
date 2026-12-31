@@ -648,7 +648,10 @@ class KeySupersetMulti(Test):
         for elt in subject:
             if not isinstance(elt, dict):
                 return f"member {elt} is not a dict"
-            if elt.get("SignatureType") not in self.sig_types:
+            sig_type = elt.get("SignatureType")
+            if not isinstance(sig_type, str):
+                return f"SignatureType of member {elt!r} is not a str"
+            if sig_type not in self.sig_types:
                 continue
             keys = elt.get("Keys")
             if not isinstance(keys, list):
