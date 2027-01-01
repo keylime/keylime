@@ -3,6 +3,8 @@
 # ORM model with dynamically-created attributes from metaclasses
 from datetime import timedelta
 
+from sqlalchemy import and_
+
 from keylime import config, keylime_logging
 from keylime.models.base import *
 
@@ -86,7 +88,9 @@ class Attestation(PersistableModel):
         if not self.capabilities_received_at and any(item.capabilities for item in self.evidence):
             self.capabilities_received_at = now
 
-        if any(item.chosen_parameters and item.chosen_parameters.changes.get("challenge") for item in self.evidence):
+        if not self.challenges_expire_at and any(
+            item.chosen_parameters and item.chosen_parameters.values.get("challenge") for item in self.evidence
+        ):
             challenge_lifetime = config.getint("verifier", "challenge_lifetime", fallback=1800)
             self.challenges_expire_at = self.capabilities_received_at + timedelta(seconds=challenge_lifetime)
 
@@ -104,7 +108,8 @@ class Attestation(PersistableModel):
         #     if evidence_item.data and evidence_item.data.changes:
         #         self.evidence_received_at = now
 
-        # TODO: Set verification_completed_at
+        if not self.verification_completed_at and self.evaluation and self.evaluation != "pending":
+            self.verification_completed_at = now
 
     def refresh_metadata(self):
         self._set_stage()
@@ -120,11 +125,6 @@ class Attestation(PersistableModel):
 
         self.evaluation = "pending"
         self.refresh_metadata()
-
-        # TODO: move to verification engine
-        # last_attestation = Attestation.get_latest(agent.agent_id)
-        # if not last_attestation and agent.next_ima_ml_entry:
-        #     attestation.starting_ima_offset = agent.next_ima_ml_entry
 
     def receive_capabilities(self, data):
         # Lazy import to avoid circular dependency
@@ -224,6 +224,14 @@ class Attestation(PersistableModel):
         return output
 
     def commit_changes(self, session=None, persist=True):
+        # Ensure challenges_expire_at is set whenever capabilities have been received.
+        # _set_timestamps() sets this via the evidence record-set, but the record-set may be
+        # transiently empty at the time refresh_metadata() is called during process_capabilities().
+        # Enforcing the invariant here guarantees the field is persisted correctly.
+        if not self.challenges_expire_at and self.capabilities_received_at:
+            challenge_lifetime = config.getint("verifier", "challenge_lifetime", fallback=1800)
+            self.challenges_expire_at = self.capabilities_received_at + timedelta(seconds=challenge_lifetime)
+
         # Catch situation where multiple requests to create an attestation are received simultaneously
         if persist and self.stage == "awaiting_evidence":
             last_attestation = Attestation.get_latest(self.agent_id)
@@ -297,6 +305,35 @@ class Attestation(PersistableModel):
                 self._previous_attestation = attestation
 
         return self._previous_attestation
+
+    def cleanup_stale_priors(self):
+        """Delete prior attestations for this agent that are stuck in an incomplete state.
+
+        Stale records are those where evidence was never received or verification never
+        completed, leaving the attestation permanently blocked in an intermediate stage.
+        Only truly stuck records are removed:
+        - "awaiting_evidence" with no evidence received (client never delivered evidence)
+        - "evaluating_evidence" with no verification completed (got stuck mid-evaluation)
+
+        Completed (pass/fail) attestations are NOT deleted — only intermediate ones.
+        """
+        if not self.agent_id or self.index is None:
+            return
+
+        # Use db_mapping columns for SQLAlchemy expressions (ModelField has no .is_() method)
+        dm = Attestation.db_mapping
+        # pylint: disable=comparison-with-callable  # ORM framework pattern for querying
+        Attestation.delete_all(
+            and_(
+                dm.agent_id == self.agent_id,
+                dm.index < self.index,
+                or_(
+                    and_(dm.stage == "awaiting_evidence", dm.evidence_received_at.is_(None)),
+                    and_(dm.stage == "evaluating_evidence", dm.verification_completed_at.is_(None)),
+                ),
+            )
+        )
+        # pylint: enable=comparison-with-callable
 
     @property
     def previous_authenticated_attestation(self):

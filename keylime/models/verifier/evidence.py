@@ -10,6 +10,9 @@ logger = keylime_logging.init_logging("verifier")
 
 
 class EvidenceItem(PersistableModel):
+    evidence_class: str
+    evidence_type: str
+
     @classmethod
     def _schema(cls):
         # Lazy import to avoid circular dependency
@@ -205,7 +208,7 @@ class Capabilities(PersistableModel):
             if self.component_version:
                 only.append("component_version")
 
-            if self.component_version:
+            if self.evidence_version:
                 only.append("evidence_version")
 
             if self.meta:
@@ -382,7 +385,7 @@ class CertificationParameters(ChosenParameters):
         # fields can vary by evidence_type (even when the evidence_types belong to the same evidence_class)
 
     def generate_challenge(self, bit_length):
-        self.challenge = Nonce.generate(bit_length)
+        self.change("challenge", Nonce.generate(bit_length))
 
     def render(self, only=None):
         output = super().render(only)
@@ -437,12 +440,6 @@ class LogParameters(ChosenParameters):
 
         if not check_against.supports_partial_access and self.entry_count is not None:
             self._add_error("entry_count", "not allowed when supports_partial_access is false")
-
-            if not check_against.supports_partial_access and self.starting_offset is not None:
-                self._add_error("starting_offset", "not allowed when supports_partial_access is false")
-
-            if not check_against.supports_partial_access and self.entry_count is not None:
-                self._add_error("entry_count", "not allowed when supports_partial_access is false")
 
     def render(self, only=None):
         output = super().render(only)
